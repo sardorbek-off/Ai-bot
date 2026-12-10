@@ -102,6 +102,10 @@ client: AsyncOpenAI | None = None
 gemini_api_key: str = ""
 
 BOT_COMMANDS = [
+    BotCommand(
+        command="info",
+        description="Birqancha limitlar bor, shuning uchun iltimos, savolni qisqa va aniq yozing",
+    ),
     BotCommand(command="start", description="Botni boshlash va qo'llanma"),
     BotCommand(command="img", description="AI orqali rasm yaratish"),
     BotCommand(command="search", description="Internetdan jonli qidirish"),
@@ -620,14 +624,8 @@ async def handle_image_generation(message: Message, prompt: str) -> None:
         img_bytes, engine, gemini_reason = await generate_ai_image(prompt)
         if not img_bytes:
             await message.answer(
-                "Sifatli rasm yaratuvchi model hozircha ulanmagan.\n"
+                "Kechirasiz rasm yaratish uchun limitingiz tugadi\n"
                 f"Sabab (Gemini): {gemini_reason}\n\n"
-                "Google bepul API kalitida rasm chizish limiti odatda yopiq bo'ladi (eski sifatsiz "
-                "versiyalarni esa o'chirib qo'ydim).\n\n"
-                "Haqiqiy fotosuratdek chiroyli rasmlar uchun bepul Cloudflare FLUX.2 kalitini "
-                ".env fayliga qo'shing:\n"
-                "CF_ACCOUNT_ID=...\n"
-                "CF_API_TOKEN=..."
             )
             return
         photo = BufferedInputFile(img_bytes, filename="ai_image.png")
