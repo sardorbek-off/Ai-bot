@@ -18,18 +18,32 @@ Kalitlar kod ichiga YOZILMAYDI:
 import asyncio
 import base64
 import hashlib
+import hmac
 import io
+import json
 import logging
 import os
 import re
+import sqlite3
 import time
 import urllib.parse
 from pathlib import Path
 
 import aiohttp
+import asyncpg
+import edge_tts
 from aiogram import Bot, Dispatcher, F
 from aiogram.filters import Command, CommandStart
-from aiogram.types import BotCommand, BufferedInputFile, CallbackQuery, Message
+from aiogram.types import (
+    BotCommand,
+    BufferedInputFile,
+    CallbackQuery,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    KeyboardButton,
+    Message,
+    ReplyKeyboardMarkup,
+)
 from aiogram.webhook.aiohttp_server import SimpleRequestHandler, setup_application
 from aiohttp import web
 from openai import APIConnectionError, APITimeoutError, AsyncOpenAI
@@ -112,11 +126,193 @@ BOT_COMMANDS = [
     BotCommand(command="start", description="Botni boshlash va qo'llanma"),
     BotCommand(command="img", description="AI orqali rasm yaratish"),
     BotCommand(command="search", description="Internetdan jonli qidirish"),
-    BotCommand(command="oyin", description="Kompyuterga qarshi 10 xil o'yin"),
+    BotCommand(command="oyin", description="AI ga qarshi 10 xil o'yin 🤯"),
+    BotCommand(command="tarjima", description="Tarjimon"),
+    BotCommand(command="reyting", description="O'yin reytingi"),
+    BotCommand(command="ovoz", description="Ovozli javobni yoqish/o'chirish"),
     BotCommand(command="reset", description="Suhbat xotirasini tozalash"),
     BotCommand(command="status", description="Gemini modellari holati"),
     BotCommand(command="help", description="Yordam va imkoniyatlar"),
 ]
+
+
+# Tugmalar
+BTN_GAME = "🎮 O'yinlar"
+BTN_RATING = "🏆 Reyting"
+BTN_IMAGE = "🎨 Rasm chizish"
+BTN_SEARCH = "🌐 Qidiruv"
+BTN_TRANSLATE = "🔤 Tarjima"
+BTN_VOICE = "🔊 Ovozli javob"
+BTN_RESET = "🗑 Tozalash"
+MAIN_KEYBOARD = ReplyKeyboardMarkup(
+    keyboard=[
+        [KeyboardButton(text=BTN_GAME), KeyboardButton(text=BTN_RATING)],
+        [KeyboardButton(text=BTN_IMAGE), KeyboardButton(text=BTN_SEARCH)],
+        [KeyboardButton(text=BTN_TRANSLATE), KeyboardButton(text=BTN_VOICE)],
+        [KeyboardButton(text=BTN_RESET)],
+    ],
+    resize_keyboard=True,
+)
+LANGUAGES = {"uz": "o'zbek", "ru": "rus", "en": "ingliz"}
+VOICES = {"uz": "uz-UZ-SardorNeural", "ru": "ru-RU-DmitryNeural", "en": "en-US-GuyNeural"}
+GAME_NAMES = {"xo", "tqq", "ilon", "xotira", "son", "tez", "yulduz", "hisobla", "rang"}
+MAX_SCORE = 500
+
+
+# ---------- SQL BAZA ----------
+# DATABASE_URL berilsa PostgreSQL, bo'lmasa bot.db (SQLite) ishlatiladi
+SQLITE_PATH = Path(__file__).resolve().parent / "bot.db"
+pg_pool: asyncpg.Pool | None = None
+
+SCHEMA = [
+    """CREATE TABLE IF NOT EXISTS users (
+        user_id BIGINT PRIMARY KEY,
+        name TEXT NOT NULL DEFAULT '',
+        voice INTEGER NOT NULL DEFAULT 0,
+        history TEXT NOT NULL DEFAULT '[]'
+    )""",
+    """CREATE TABLE IF NOT EXISTS scores (
+        user_id BIGINT NOT NULL,
+        game TEXT NOT NULL,
+        score INTEGER NOT NULL,
+        PRIMARY KEY (user_id, game)
+    )""",
+]
+
+
+async def sql(query: str, *params) -> list:
+    """So'rovni bajaradi. Parametrlar $1, $2 ... ko'rinishida yoziladi."""
+    if pg_pool is not None:
+        return await pg_pool.fetch(query, *params)
+    connection = sqlite3.connect(SQLITE_PATH)
+    try:
+        with connection:
+            return connection.execute(re.sub(r"\$(\d+)", r"?\1", query), params).fetchall()
+    finally:
+        connection.close()
+
+
+async def init_db() -> None:
+    global pg_pool
+    url = os.getenv("DATABASE_URL", "").strip()
+    if url:
+        url = re.sub(r"[&?]channel_binding=[^&]*", "", url)
+        pg_pool = await asyncpg.create_pool(url, min_size=0, max_size=3)
+        logging.info("Baza: PostgreSQL")
+    else:
+        logging.info("Baza: SQLite (%s)", SQLITE_PATH.name)
+    for statement in SCHEMA:
+        await sql(statement)
+
+
+async def save_user(user_id: int, name: str) -> None:
+    await sql(
+        "INSERT INTO users (user_id, name) VALUES ($1, $2) "
+        "ON CONFLICT (user_id) DO UPDATE SET name = excluded.name",
+        user_id,
+        name,
+    )
+
+
+async def load_history(user_id: int) -> list[dict[str, str]]:
+    if user_id not in history:
+        rows = await sql("SELECT history FROM users WHERE user_id = $1", user_id)
+        history[user_id] = json.loads(rows[0][0]) if rows else []
+    return history[user_id]
+
+
+async def save_history_to_db(user_id: int) -> None:
+    await sql(
+        "INSERT INTO users (user_id, history) VALUES ($1, $2) "
+        "ON CONFLICT (user_id) DO UPDATE SET history = excluded.history",
+        user_id,
+        json.dumps(history.get(user_id, []), ensure_ascii=False),
+    )
+
+
+async def voice_enabled(user_id: int) -> bool:
+    rows = await sql("SELECT voice FROM users WHERE user_id = $1", user_id)
+    return bool(rows and rows[0][0])
+
+
+async def save_score(user_id: int, game: str, score: int) -> None:
+    """Har bir o'yin bo'yicha faqat eng yaxshi natija saqlanadi."""
+    await sql(
+        "INSERT INTO scores (user_id, game, score) VALUES ($1, $2, $3) "
+        "ON CONFLICT (user_id, game) DO UPDATE SET score = excluded.score "
+        "WHERE excluded.score > scores.score",
+        user_id,
+        game,
+        score,
+    )
+
+
+async def top_players() -> list:
+    return await sql(
+        "SELECT u.user_id, u.name, SUM(s.score) AS total FROM scores s "
+        "JOIN users u ON u.user_id = s.user_id "
+        "GROUP BY u.user_id, u.name ORDER BY total DESC"
+    )
+
+
+# ---------- OVOZLI JAVOB ----------
+def guess_language(text: str) -> str:
+    if len(re.findall(r"[а-яё]", text, re.IGNORECASE)) > len(text) * 0.3:
+        return "ru"
+    uzbek = r"[og]['‘’ʻ]|\b(va|bu|men|siz|uchun|bilan|salom|ham|yoki)\b"
+    return "uz" if re.search(uzbek, text, re.IGNORECASE) else "en"
+
+
+async def text_to_speech(text: str) -> bytes:
+    clean = re.sub(r"```.*?```", " ", text, flags=re.DOTALL)  # kod o'qilmaydi
+    clean = re.sub(r"https?://\S+|[*_`#>|]", "", clean).strip()[:800]
+    if not clean:
+        return b""
+    audio = bytearray()
+    speech = edge_tts.Communicate(clean, VOICES[guess_language(clean)])
+    async for chunk in speech.stream():
+        if chunk["type"] == "audio":
+            audio.extend(chunk["data"])
+    return bytes(audio)
+
+
+async def send_answer(message: Message, text: str) -> None:
+    """Javobni yuboradi, ovoz yoqilgan bo'lsa o'qib ham beradi."""
+    await send_long_message(message, text)
+    try:
+        if not message.from_user or not await voice_enabled(message.from_user.id):
+            return
+        audio = await asyncio.wait_for(text_to_speech(text), timeout=30)
+        if audio:
+            await message.answer_voice(BufferedInputFile(audio, filename="javob.mp3"))
+    except Exception:
+        logging.exception("Ovozli javob xatosi")
+
+
+# ---------- O'YIN NATIJALARI ----------
+def sign_user(user_id: int, token: str) -> str:
+    """Natijani boshqa odam nomidan yuborib bo'lmasligi uchun imzo."""
+    return hmac.new(token.encode(), str(user_id).encode(), hashlib.sha256).hexdigest()
+
+
+def add_score_route(app: web.Application, token: str) -> None:
+    cors = {"Access-Control-Allow-Origin": "*"}
+
+    async def receive_score(request: web.Request) -> web.Response:
+        try:
+            data = json.loads(await request.text())
+            user_id, game, score = int(data["u"]), str(data["o"]), int(data["s"])
+            signature = str(data["sig"]).encode()
+        except (ValueError, KeyError, TypeError):
+            return web.Response(status=400, headers=cors)
+        if not hmac.compare_digest(signature, sign_user(user_id, token).encode()):
+            return web.Response(status=403, headers=cors)
+        if game not in GAME_NAMES or not 0 < score <= MAX_SCORE:
+            return web.Response(status=400, headers=cors)
+        await save_score(user_id, game, score)
+        return web.Response(text="ok", headers=cors)
+
+    app.router.add_post("/score", receive_score)
 
 
 # ---------- 2. KALITLAR VA .env ----------
@@ -223,7 +419,7 @@ async def ask_ai(
     if client is None:
         return "AI mijozi ishga tushmagan."
 
-    user_history = history.get(user_id, []) if save_history else []
+    user_history = await load_history(user_id) if save_history else []
     full_messages = (
         [{"role": "system", "content": SYSTEM_PROMPT}]
         + user_history
@@ -257,6 +453,10 @@ async def ask_ai(
                             {"role": "assistant", "content": answer},
                         ]
                     )[-MAX_HISTORY_MESSAGES:]
+                    try:
+                        await save_history_to_db(user_id)
+                    except Exception:
+                        logging.exception("Tarixni saqlashda xato")
                 return answer
             return "Javob bo'sh qaytdi, qayta urinib ko'ring."
         except APITimeoutError:
@@ -648,6 +848,7 @@ async def handle_image_generation(message: Message, prompt: str) -> None:
 async def cmd_start(message: Message) -> None:
     if message.from_user:
         pending_mode.pop(message.from_user.id, None)
+        await save_user(message.from_user.id, message.from_user.full_name)
     await message.answer(
         "Salom! Men haqiqiy Gemini imkoniyatlariga ega AI botman.\n\n"
         "Nimalar qila olaman:\n"
@@ -657,9 +858,13 @@ async def cmd_start(message: Message) -> None:
         "• Rasm yuboring — rasmdagi matn/narsani tushunib tahlil qilaman\n"
         "• Ovozli xabar yuboring — tinglab javob beraman\n"
         "• PDF / kod / matn fayl yuboring — o'qib tushuntiraman\n\n"
-        "/oyin — kompyuterga qarshi 10 xil o'yin\n"
+        "/oyin — AI ga qarshi 10 xil o'yin 🤯\n"
         "/reset — suhbat xotirasini tozalash\n"
-        "/status — Gemini modellari holati"
+        "/tarjima — tarjimon\n"
+        "/reyting — eng zo'r o'yinchilar\n"
+        "/ovoz — ovozli javobni yoqish/o'chirish\n"
+        "/status — Gemini modellari holati",
+        reply_markup=MAIN_KEYBOARD,
     )
 
 
@@ -673,14 +878,29 @@ async def cmd_game(message: Message) -> None:
 @dp.callback_query(F.game_short_name == GAME_SHORT_NAME)
 async def open_game(callback: CallbackQuery) -> None:
     """Play tugmasi bosilganda o'yin sahifasini ochadi."""
-    await callback.answer(url=GAME_URL)
+    url = GAME_URL
+    server = (os.getenv("WEBHOOK_URL") or os.getenv("RENDER_EXTERNAL_URL") or "").strip()
+    if server:
+        user = callback.from_user
+        try:
+            await save_user(user.id, user.full_name)
+            query = {
+                "api": f"{server.rstrip('/')}/score",
+                "u": user.id,
+                "sig": sign_user(user.id, callback.bot.token),
+            }
+            url = f"{GAME_URL}?{urllib.parse.urlencode(query)}"
+        except Exception:
+            logging.exception("Reyting uchun havola tayyorlanmadi")
+    await callback.answer(url=url)
 
 
 @dp.message(Command("reset"))
 async def cmd_reset(message: Message) -> None:
     if message.from_user:
-        history.pop(message.from_user.id, None)
+        history[message.from_user.id] = []
         pending_mode.pop(message.from_user.id, None)
+        await save_history_to_db(message.from_user.id)
     await message.answer("Suhbat xotirasi tozalandi.")
 
 
@@ -738,6 +958,90 @@ async def cmd_search(message: Message) -> None:
     await send_long_message(message, answer)
 
 
+@dp.message(Command("reyting"))
+@dp.message(F.text == BTN_RATING)
+async def cmd_rating(message: Message) -> None:
+    if not message.from_user:
+        return
+    pending_mode.pop(message.from_user.id, None)
+    players = await top_players()
+    if not players:
+        await message.answer("Reyting hozircha bo'sh. /oyin ni o'ynab, birinchi bo'ling!")
+        return
+    medals = ["🥇", "🥈", "🥉"]
+    lines = ["🏆 Eng zo'r o'yinchilar", ""]
+    for place, row in enumerate(players[:10]):
+        mark = medals[place] if place < 3 else f"{place + 1}."
+        lines.append(f"{mark} {row[1]} — {row[2]} ochko")
+    for place, row in enumerate(players):
+        if row[0] == message.from_user.id:
+            lines += ["", f"Siz: {place + 1}-o'rin, {row[2]} ochko"]
+    await message.answer("\n".join(lines))
+
+
+@dp.message(Command("ovoz"))
+@dp.message(F.text == BTN_VOICE)
+async def cmd_voice(message: Message) -> None:
+    if not message.from_user:
+        return
+    user_id = message.from_user.id
+    pending_mode.pop(user_id, None)
+    enabled = not await voice_enabled(user_id)
+    await save_user(user_id, message.from_user.full_name)
+    await sql("UPDATE users SET voice = $1 WHERE user_id = $2", int(enabled), user_id)
+    await message.answer("🔊 Ovozli javob yoqildi" if enabled else "🔇 Ovozli javob o'chirildi")
+
+
+@dp.message(Command("tarjima"))
+@dp.message(F.text == BTN_TRANSLATE)
+async def cmd_translate(message: Message) -> None:
+    if message.from_user:
+        pending_mode.pop(message.from_user.id, None)
+    buttons = [
+        InlineKeyboardButton(text=name.capitalize() + " tiliga", callback_data=f"tr:{code}")
+        for code, name in LANGUAGES.items()
+    ]
+    await message.answer(
+        "Qaysi tilga tarjima qilay?",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=[[b] for b in buttons]),
+    )
+
+
+@dp.callback_query(F.data.startswith("tr:"))
+async def choose_language(callback: CallbackQuery) -> None:
+    code = callback.data.split(":")[1]
+    if code in LANGUAGES:
+        pending_mode[callback.from_user.id] = f"tr:{code}"
+        await callback.message.answer(
+            f"Matnni yuboring, {LANGUAGES[code]} tiliga tarjima qilaman."
+        )
+    await callback.answer()
+
+
+@dp.message(F.text == BTN_GAME)
+async def btn_game(message: Message) -> None:
+    await cmd_game(message)
+
+
+@dp.message(F.text == BTN_IMAGE)
+async def btn_image(message: Message) -> None:
+    if message.from_user:
+        pending_mode[message.from_user.id] = "img"
+    await message.answer("🎨 Qanday rasm chizay? Tavsifini yozing.")
+
+
+@dp.message(F.text == BTN_SEARCH)
+async def btn_search(message: Message) -> None:
+    if message.from_user:
+        pending_mode[message.from_user.id] = "search"
+    await message.answer("🌐 Internetdan nimani qidiray?")
+
+
+@dp.message(F.text == BTN_RESET)
+async def btn_reset(message: Message) -> None:
+    await cmd_reset(message)
+
+
 @dp.message(F.photo)
 async def handle_photo(message: Message) -> None:
     if not message.from_user or not message.photo:
@@ -786,7 +1090,7 @@ async def handle_voice(message: Message) -> None:
         {"inline_data": {"mime_type": mime, "data": b64}},
     ]
     answer = await ask_gemini_native(parts)
-    await send_long_message(message, answer)
+    await send_answer(message, answer)
 
 
 @dp.message(F.document)
@@ -850,6 +1154,16 @@ async def handle_text(message: Message) -> None:
         await send_long_message(message, answer)
         return
 
+    if mode and mode.startswith("tr:"):
+        await message.bot.send_chat_action(message.chat.id, "typing")
+        prompt = (
+            f"Quyidagi matnni {LANGUAGES[mode[3:]]} tiliga tarjima qil. "
+            f"Faqat tarjimani yoz:\n\n{message.text}"
+        )
+        answer = await ask_ai(message.from_user.id, prompt, save_history=False)
+        await send_answer(message, answer)
+        return
+
     match = IMAGE_INTENT_RE.match(message.text)
     if match:
         prompt = (match.group(1) or match.group(2) or match.group(3) or "").strip()
@@ -858,7 +1172,7 @@ async def handle_text(message: Message) -> None:
 
     await message.bot.send_chat_action(message.chat.id, "typing")
     answer = await ask_ai(message.from_user.id, message.text)
-    await send_long_message(message, answer)
+    await send_answer(message, answer)
 
 
 @dp.message()
@@ -895,6 +1209,7 @@ async def run_webhook_server(bot: Bot, webhook_base: str, port: int) -> None:
 
     app = web.Application()
     app.router.add_get("/", health_check)
+    add_score_route(app, bot.token)
     SimpleRequestHandler(
         dispatcher=dp,
         bot=bot,
@@ -919,6 +1234,7 @@ async def run_polling_mode(bot: Bot, port_str: str | None) -> None:
     if port_str:
         app = web.Application()
         app.router.add_get("/", health_check)
+        add_score_route(app, bot.token)
         runner = web.AppRunner(app)
         await runner.setup()
         await web.TCPSite(runner, "0.0.0.0", int(port_str)).start()
@@ -949,6 +1265,7 @@ async def main() -> None:
     )
 
     bot = Bot(token=bot_token)
+    await init_db()
     webhook_base = (
         os.getenv("WEBHOOK_URL") or os.getenv("RENDER_EXTERNAL_URL") or ""
     ).strip()
