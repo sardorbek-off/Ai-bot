@@ -112,7 +112,7 @@ BOT_COMMANDS = [
     BotCommand(command="start", description="Botni boshlash va qo'llanma"),
     BotCommand(command="img", description="AI orqali rasm yaratish"),
     BotCommand(command="search", description="Internetdan jonli qidirish"),
-    BotCommand(command="oyin", description="Kompyuterga qarshi o'yin"),
+    BotCommand(command="oyin", description="Kompyuterga qarshi 10 xil o'yin"),
     BotCommand(command="reset", description="Suhbat xotirasini tozalash"),
     BotCommand(command="status", description="Gemini modellari holati"),
     BotCommand(command="help", description="Yordam va imkoniyatlar"),
@@ -657,7 +657,7 @@ async def cmd_start(message: Message) -> None:
         "• Rasm yuboring — rasmdagi matn/narsani tushunib tahlil qilaman\n"
         "• Ovozli xabar yuboring — tinglab javob beraman\n"
         "• PDF / kod / matn fayl yuboring — o'qib tushuntiraman\n\n"
-        "/oyin — kompyuterga qarshi X-O o'yini\n"
+        "/oyin — kompyuterga qarshi 10 xil o'yin\n"
         "/reset — suhbat xotirasini tozalash\n"
         "/status — Gemini modellari holati"
     )
