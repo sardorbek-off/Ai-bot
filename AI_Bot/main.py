@@ -158,6 +158,7 @@ BTN_VOICE = "🔊 Ovozli javob"
 BTN_RESET = "🗑 Tozalash"
 BTN_FILE = "📄 Fayl yaratish"
 BTN_SLIDES = "📊 Slayd"
+BTN_VIDEO = "🎬 Video"
 BTN_PDF = "📕 PDF"
 MAIN_KEYBOARD = ReplyKeyboardMarkup(
     keyboard=[
@@ -165,6 +166,7 @@ MAIN_KEYBOARD = ReplyKeyboardMarkup(
         [KeyboardButton(text=BTN_GAME), KeyboardButton(text=BTN_RATING)],
         [KeyboardButton(text=BTN_IMAGE), KeyboardButton(text=BTN_SEARCH)],
         [KeyboardButton(text=BTN_TRANSLATE), KeyboardButton(text=BTN_VOICE)],
+        [KeyboardButton(text=BTN_VIDEO)],
         [KeyboardButton(text=BTN_FILE), KeyboardButton(text=BTN_RESET)],
     ],
     resize_keyboard=True,
@@ -1314,6 +1316,7 @@ async def cmd_slides_pdf(message: Message) -> None:
 
 
 @dp.message(Command("video"))
+@dp.message(F.text == BTN_VIDEO)
 async def cmd_video(message: Message) -> None:
     if message.from_user:
         pending_mode.pop(message.from_user.id, None)
