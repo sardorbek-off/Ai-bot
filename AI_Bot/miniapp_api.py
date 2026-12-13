@@ -58,7 +58,7 @@ def verify_init_data(init_data: str, bot_token: str) -> dict | None:
             return None
 
         data_check_string = "\n".join(f"{key}={value}" for key, value in sorted(fields.items()))
-        secret_key = hmac.new(bot_token.encode("utf-8"), b"WebAppData", hashlib.sha256).digest()
+        secret_key = hmac.new(b"WebAppData", bot_token.encode("utf-8"), hashlib.sha256).digest()
         expected_hash = hmac.new(secret_key, data_check_string.encode("utf-8"), hashlib.sha256).hexdigest()
         if not hmac.compare_digest(expected_hash, supplied_hash):
             return None
