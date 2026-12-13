@@ -140,6 +140,7 @@ BOT_COMMANDS = [
     BotCommand(command="ovoz", description="Ovozli javobni yoqish/o'chirish"),
     BotCommand(command="slayd", description="Taqdimot (slayd) yaratish"),
     BotCommand(command="pdf", description="PDF hujjat yaratish"),
+    BotCommand(command="video", description="Video nima haqidaligini bilish"),
     BotCommand(command="fayl", description="Fayl yaratish"),
     BotCommand(command="reset", description="Suhbat xotirasini tozalash"),
     BotCommand(command="status", description="Gemini modellari holati"),
@@ -496,6 +497,68 @@ async def handle_file_request(message: Message, request: str, kind: str = "") ->
             pass
 
 
+# ---------- VIDEO TUSHUNISH ----------
+MAX_VIDEO_BYTES = 14 * 1024 * 1024  # Gemini'ga to'g'ridan-to'g'ri yuborish chegarasi
+YOUTUBE_RE = re.compile(
+    r"(?:youtube\.com/(?:watch\?(?:\S*?&)?v=|shorts/|live/|embed/)|youtu\.be/)([\w-]{11})"
+)
+OTHER_VIDEO_RE = re.compile(r"(?:instagram\.com|tiktok\.com|fb\.watch|facebook\.com)/\S+", re.IGNORECASE)
+VIDEO_QUESTION = (
+    "Bu video nima haqida? Qisqa mazmunini va asosiy fikrlarini ayt. "
+    "O'zbek tilida javob ber."
+)
+
+
+async def analyze_video(message: Message, video_part: dict, question: str) -> None:
+    await message.answer("🎬 Videoni ko'ryapman, biroz kuting...")
+    answer = await ask_gemini_native(
+        [video_part, {"text": question}], timeout_seconds=120
+    )
+    if answer.startswith("Gemini xatosi (kod 400)"):
+        answer = "Videoni ocholmadim. U ochiq (public) va juda uzun emasligini tekshiring."
+    else:
+        # Keyingi savollar uchun javobni suhbat xotirasiga qo'shamiz
+        try:
+            user_id = message.from_user.id
+            history[user_id] = (
+                await load_history(user_id)
+                + [
+                    {"role": "user", "content": f"[Video yuborildi] {question}"},
+                    {"role": "assistant", "content": answer},
+                ]
+            )[-MAX_HISTORY_MESSAGES:]
+            await save_history_to_db(user_id)
+        except Exception:
+            logging.exception("Tarixni saqlashda xato")
+    await send_answer(message, answer)
+
+
+async def handle_video_link(message: Message) -> bool:
+    """Matnda video havolasi bo'lsa, javob beradi va True qaytaradi."""
+    text = message.text or ""
+    match = YOUTUBE_RE.search(text)
+    if match:
+        rest = re.sub(r"(?:https?://)?\S*youtu\S+|^/video\S*", "", text).strip()
+        url = f"https://www.youtube.com/watch?v={match.group(1)}"
+        await analyze_video(message, {"file_data": {"file_uri": url}}, rest or VIDEO_QUESTION)
+        return True
+    if "instagram.com" in text.lower():
+        await message.answer(NO_INSTAGRAM_TEXT)
+        return True
+    if OTHER_VIDEO_RE.search(text):
+        await message.answer(
+            "TikTok va Facebook havolasini ocha olmayman. "
+            "Videoning o'zini shu yerga yuboring (14 MB gacha), ko'rib aytib beraman."
+        )
+        return True
+    return False
+
+
+NO_INSTAGRAM_TEXT = (
+    "Kechirasiz, men Instagram Reels'ni ko'ra olmayman, bu Instagram qoidalariga zid."
+)
+
+
 # ---------- O'YIN NATIJALARI ----------
 def sign_user(user_id: int, token: str) -> str:
     """Natijani boshqa odam nomidan yuborib bo'lmasligi uchun imzo."""
@@ -701,6 +764,7 @@ async def ask_ai(
 async def ask_gemini_native(
     parts: list[dict],
     use_search: bool = False,
+    timeout_seconds: int = 45,
 ) -> str:
     """Audio, PDF yoki Google Search grounding uchun Gemini native REST API."""
     global last_used_model
@@ -721,7 +785,7 @@ async def ask_gemini_native(
     ordered_models = get_ordered_models()
     last_code: int | None = None
 
-    timeout = aiohttp.ClientTimeout(total=45)
+    timeout = aiohttp.ClientTimeout(total=timeout_seconds)
     async with aiohttp.ClientSession(timeout=timeout) as session:
         for index, model_name in enumerate(ordered_models):
             url = f"{GEMINI_NATIVE_URL}/{model_name}:generateContent"
@@ -1064,7 +1128,8 @@ async def cmd_start(message: Message) -> None:
         "• /search — internetdan jonli qidirish\n"
         "• Rasm yuboring — rasmdagi matn/narsani tushunib tahlil qilaman\n"
         "• Ovozli xabar yuboring — tinglab javob beraman\n"
-        "• PDF / kod / matn fayl yuboring — o'qib tushuntiraman\n\n"
+        "• PDF / kod / matn fayl yuboring — o'qib tushuntiraman\n"
+        "• YouTube havolasi yoki video yuboring — nima haqidaligini aytaman\n\n"
         "/oyin — AI ga qarshi 10 xil o'yin 🤯\n"
         "/reset — suhbat xotirasini tozalash\n"
         "/tarjima — tarjimon\n"
@@ -1072,6 +1137,7 @@ async def cmd_start(message: Message) -> None:
         "/pdf — PDF hujjat yaratish\n"
         "/fayl — kod, Word, Excel va boshqa fayllar\n"
         "/reyting — eng zo'r o'yinchilar\n"
+        "/video — video nima haqidaligini bilish\n"
         "/ovoz — ovozli javobni yoqish/o'chirish\n"
         "/status — Gemini modellari holati",
         reply_markup=MAIN_KEYBOARD,
@@ -1247,6 +1313,20 @@ async def cmd_slides_pdf(message: Message) -> None:
     )
 
 
+@dp.message(Command("video"))
+async def cmd_video(message: Message) -> None:
+    if message.from_user:
+        pending_mode.pop(message.from_user.id, None)
+        if await handle_video_link(message):
+            return
+    await message.answer(
+        "🎬 Video nima haqidaligini aytib beraman:\n"
+        "• YouTube havolasini yuboring\n"
+        "• yoki videoning o'zini yuboring (14 MB gacha)\n\n"
+        + NO_INSTAGRAM_TEXT
+    )
+
+
 @dp.message(Command("fayl"))
 @dp.message(F.text == BTN_FILE)
 async def cmd_file(message: Message) -> None:
@@ -1339,6 +1419,21 @@ async def handle_voice(message: Message) -> None:
     await send_answer(message, answer)
 
 
+@dp.message(F.video | F.video_note | F.animation | F.document.mime_type.startswith("video/"))
+async def handle_video(message: Message) -> None:
+    media = message.video or message.video_note or message.animation or message.document
+    if not media or not message.from_user:
+        return
+    pending_mode.pop(message.from_user.id, None)
+    if media.file_size and media.file_size > MAX_VIDEO_BYTES:
+        await message.answer("Video 14 MB dan kichik bo'lishi kerak. Qisqaroq qismini yuboring.")
+        return
+    data = await download_telegram_bytes(message, media)
+    mime = getattr(media, "mime_type", None) or "video/mp4"
+    video_part = {"inline_data": {"mime_type": mime, "data": base64.b64encode(data).decode("ascii")}}
+    await analyze_video(message, video_part, (message.caption or "").strip() or VIDEO_QUESTION)
+
+
 @dp.message(F.document)
 async def handle_document(message: Message) -> None:
     doc = message.document
@@ -1411,6 +1506,9 @@ async def handle_text(message: Message) -> None:
         )
         answer = await ask_ai(message.from_user.id, prompt, save_history=False)
         await send_answer(message, answer)
+        return
+
+    if not mode and await handle_video_link(message):
         return
 
     match = IMAGE_INTENT_RE.match(message.text)
