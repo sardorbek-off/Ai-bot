@@ -15,6 +15,7 @@ Kalitlar kod ichiga YOZILMAYDI:
   - serverda:    BOT_TOKEN va API_KEY "Environment Variables" ga yoziladi
 """
 
+import array
 import asyncio
 import base64
 import csv
@@ -24,20 +25,27 @@ import html
 import io
 import json
 import logging
+import math
 import os
+import random
 import re
 import sqlite3
+import subprocess
+import tempfile
 import time
 import urllib.parse
+import wave
 from pathlib import Path
 
 import aiohttp
 import asyncpg
 import docx
 import edge_tts
+import imageio_ffmpeg
 import openpyxl
 import pptx
 import pymupdf
+from PIL import Image, ImageColor, ImageDraw, ImageFilter
 from aiogram import Bot, Dispatcher, F
 from aiogram.filters import Command, CommandStart
 from aiogram.types import (
@@ -47,7 +55,9 @@ from aiogram.types import (
     InlineKeyboardButton,
     InlineKeyboardMarkup,
     KeyboardButton,
+    LabeledPrice,
     Message,
+    PreCheckoutQuery,
     ReplyKeyboardMarkup,
 )
 from aiogram.webhook.aiohttp_server import SimpleRequestHandler, setup_application
@@ -142,6 +152,9 @@ BOT_COMMANDS = [
     BotCommand(command="pdf", description="PDF hujjat yaratish"),
     BotCommand(command="video", description="Video nima haqidaligini bilish"),
     BotCommand(command="fayl", description="Fayl yaratish"),
+    BotCommand(command="premium", description="Premium tariflar va imkoniyatlar"),
+    BotCommand(command="terms", description="Shartlar"),
+    BotCommand(command="paysupport", description="To'lov bo'yicha yordam"),
     BotCommand(command="reset", description="Suhbat xotirasini tozalash"),
     BotCommand(command="status", description="Gemini modellari holati"),
     BotCommand(command="help", description="Yordam va imkoniyatlar"),
@@ -158,15 +171,16 @@ BTN_VOICE = "🔊 Ovozli javob"
 BTN_RESET = "🗑 Tozalash"
 BTN_FILE = "📄 Fayl yaratish"
 BTN_SLIDES = "📊 Slayd"
-BTN_VIDEO = "🎬 Video"
 BTN_PDF = "📕 PDF"
+BTN_VIDEO = "🎬 Video"
+BTN_PREMIUM = "⭐ Premium"
 MAIN_KEYBOARD = ReplyKeyboardMarkup(
     keyboard=[
         [KeyboardButton(text=BTN_SLIDES), KeyboardButton(text=BTN_PDF)],
         [KeyboardButton(text=BTN_GAME), KeyboardButton(text=BTN_RATING)],
         [KeyboardButton(text=BTN_IMAGE), KeyboardButton(text=BTN_SEARCH)],
         [KeyboardButton(text=BTN_TRANSLATE), KeyboardButton(text=BTN_VOICE)],
-        [KeyboardButton(text=BTN_VIDEO)],
+        [KeyboardButton(text=BTN_VIDEO), KeyboardButton(text=BTN_PREMIUM)],
         [KeyboardButton(text=BTN_FILE), KeyboardButton(text=BTN_RESET)],
     ],
     resize_keyboard=True,
@@ -194,6 +208,16 @@ SCHEMA = [
         game TEXT NOT NULL,
         score INTEGER NOT NULL,
         PRIMARY KEY (user_id, game)
+    )""",
+    """CREATE TABLE IF NOT EXISTS premium (
+        user_id BIGINT PRIMARY KEY,
+        until_ts BIGINT NOT NULL
+    )""",
+    """CREATE TABLE IF NOT EXISTS payments (
+        charge_id TEXT PRIMARY KEY,
+        user_id BIGINT NOT NULL,
+        stars INTEGER NOT NULL,
+        days INTEGER NOT NULL
     )""",
 ]
 
@@ -1068,9 +1092,9 @@ async def try_pollinations_new(prompt: str) -> tuple[bytes | None, str]:
     return None, "Pollinations xato qaytardi"
 
 
-async def generate_ai_image(user_prompt: str) -> tuple[bytes | None, str, str]:
+async def generate_ai_image(user_prompt: str, enhance: bool = True) -> tuple[bytes | None, str, str]:
     """Zamonaviy fotorealistik modellar zanjiri (eski versiyalar mutlaqo ishlatilmaydi)."""
-    english_prompt = await enhance_image_prompt(user_prompt)
+    english_prompt = await enhance_image_prompt(user_prompt) if enhance else user_prompt
 
     img_bytes, info = await try_gemini_image(english_prompt)
     if img_bytes:
@@ -1139,6 +1163,7 @@ async def cmd_start(message: Message) -> None:
         "/pdf — PDF hujjat yaratish\n"
         "/fayl — kod, Word, Excel va boshqa fayllar\n"
         "/reyting — eng zo'r o'yinchilar\n"
+        "/premium — video, animatsion hikoya, ovozlashtirish, referat\n"
         "/video — video nima haqidaligini bilish\n"
         "/ovoz — ovozli javobni yoqish/o'chirish\n"
         "/status — Gemini modellari holati",
@@ -1330,6 +1355,1070 @@ async def cmd_video(message: Message) -> None:
     )
 
 
+# ---------- PREMIUM: TARIF, TO'LOV ----------
+# kod: (nomi, kun, narx yulduzda, izoh)
+PLANS = {
+    "week": ("Haftalik", 7, 20, ""),
+    "month": ("Oylik", 30, 50, " (37.5% tejaysiz)"),
+    "year": ("Yillik", 365, 375, " (37.5% tejaysiz)"),
+}
+PREMIUM_VOICES = {
+    "uzf": ("🇺🇿 Madina", "uz-UZ-MadinaNeural"),
+    "uzm": ("🇺🇿 Sardor", "uz-UZ-SardorNeural"),
+    "ruf": ("🇷🇺 Svetlana", "ru-RU-SvetlanaNeural"),
+    "rum": ("🇷🇺 Dmitry", "ru-RU-DmitryNeural"),
+    "enf": ("🇬🇧 Jenny", "en-US-JennyNeural"),
+    "enm": ("🇬🇧 Guy", "en-US-GuyNeural"),
+}
+PREMIUM_PROMPTS = {
+    "video": "🎞 Qaysi mavzuda video tayyorlay? Yozib yuboring.",
+    "referat": "📝 Referat mavzusini yozib yuboring.",
+    "multfilm": "🧸 Hikoya g'oyasini yozing. Masalan: bola metroda buvisiga joy beradi",
+}
+
+
+def admin_id() -> int:
+    value = os.getenv("ADMIN_ID", "").strip()
+    return int(value) if value.isdigit() else 0
+
+
+def can_sell() -> bool:
+    """Serverda doimiy baza bo'lmasa, pul olinmaydi: to'lov ma'lumoti o'chib ketadi."""
+    return pg_pool is not None or not os.getenv("RENDER")
+
+
+async def premium_until(user_id: int) -> int:
+    rows = await sql("SELECT until_ts FROM premium WHERE user_id = $1", user_id)
+    return rows[0][0] if rows else 0
+
+
+async def is_premium(user_id: int) -> bool:
+    return user_id == admin_id() or await premium_until(user_id) > time.time()
+
+
+async def add_premium(user_id: int, seconds: int) -> None:
+    now = int(time.time())
+    await sql(
+        "INSERT INTO premium (user_id, until_ts) VALUES ($1, $2) "
+        "ON CONFLICT (user_id) DO UPDATE SET until_ts = "
+        "CASE WHEN premium.until_ts > $3 THEN premium.until_ts + $4 ELSE excluded.until_ts END",
+        user_id,
+        now + seconds,
+        now,
+        seconds,
+    )
+
+
+async def show_premium(message: Message, user_id: int) -> None:
+    if await is_premium(user_id):
+        until = await premium_until(user_id)
+        date = time.strftime("%d.%m.%Y", time.localtime(until)) if until else "cheksiz (admin)"
+        status = f"✅ Premium faol: {date}"
+    else:
+        status = "Premium hali yoqilmagan."
+    buttons = [
+        [InlineKeyboardButton(text=f"{name} — {stars} ⭐{note}", callback_data=f"buy:{code}")]
+        for code, (name, _, stars, note) in PLANS.items()
+    ]
+    buttons.append(
+        [
+            InlineKeyboardButton(text="🎞 Video yaratish", callback_data="prem:video"),
+            InlineKeyboardButton(text="🎙 Ovozlashtirish", callback_data="prem:ovoz"),
+        ]
+    )
+    buttons.append(
+        [
+            InlineKeyboardButton(text="🧸 Animatsion hikoya", callback_data="prem:multfilm"),
+            InlineKeyboardButton(text="📝 Referat", callback_data="prem:referat"),
+        ]
+    )
+    await message.answer(
+        "⭐ PREMIUM\n\n"
+        "• 🎞 Mavzu bo'yicha ovozli video yaratish\n"
+        "• 🧸 G'oyangizdan animatsion uslubdagi qisqa hikoya\n"
+        "• 🎙 Matnni 6 xil ovozda ovozlashtirish\n"
+        "• 📝 Tayyor referat (PDF va Word)\n\n"
+        "Qolgan hamma imkoniyatlar bepul va cheksiz.\n\n"
+        f"{status}\nShartlar: /terms   To'lov bo'yicha yordam: /paysupport",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons),
+    )
+
+
+async def start_premium_feature(message: Message, user_id: int, feature: str) -> None:
+    pending_mode.pop(user_id, None)
+    if not await is_premium(user_id):
+        await show_premium(message, user_id)
+        return
+    if feature == "ovoz":
+        rows = [
+            [InlineKeyboardButton(text=title, callback_data=f"voice:{code}")]
+            for code, (title, _) in PREMIUM_VOICES.items()
+        ]
+        await message.answer("🎙 Ovozni tanlang:", reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
+        return
+    pending_mode[user_id] = f"prem:{feature}"
+    await message.answer(PREMIUM_PROMPTS[feature])
+
+
+# ---------- PREMIUM: OVOZLASHTIRISH ----------
+async def speak(text: str, voice: str, **style: str) -> bytes:
+    audio = bytearray()
+    async for chunk in edge_tts.Communicate(text, voice, **style).stream():
+        if chunk["type"] == "audio":
+            audio.extend(chunk["data"])
+    if not audio:
+        raise RuntimeError("ovoz yaratilmadi")
+    return bytes(audio)
+
+
+async def make_voiceover(message: Message, code: str) -> None:
+    await message.answer("🎙 Ovozlashtirilyapti...")
+    try:
+        audio = await asyncio.wait_for(speak(message.text[:4000], PREMIUM_VOICES[code][1]), 90)
+    except Exception:
+        logging.exception("Ovozlashtirish xatosi")
+        await message.answer("Ovozlashtirib bo'lmadi. Matn tili ovozga mosligini tekshiring.")
+        return
+    await message.answer_audio(BufferedInputFile(audio, filename="ovoz.mp3"))
+
+
+# ---------- PREMIUM: VIDEO YARATISH ----------
+video_lock = asyncio.Semaphore(1)  # bepul serverda bir vaqtda bitta video
+VIDEO_PROMPT = """Quyidagi mavzuda qisqa video ssenariysi yoz, 4 ta sahna.
+Har bir sahna aynan shu ko'rinishda bo'lsin, boshqa hech narsa yozma:
+# Sahna sarlavhasi
+RASM: sahna uchun inglizcha qisqa rasm tavsifi (rasmda yozuv bo'lmasin)
+MATN: diktor o'qiydigan 2 ta qisqa gap (foydalanuvchi tilida)
+
+Mavzu: """
+
+
+def parse_scenes(script: str) -> list[tuple[str, str, str]]:
+    found = re.findall(
+        r"^#+\s*(.+?)\s*\n\s*RASM:\s*(.+?)\s*\n\s*MATN:\s*(.+?)\s*(?=\n\s*#|\Z)",
+        script.replace("**", ""),
+        re.MULTILINE | re.DOTALL,
+    )
+    return found[:5]
+
+
+def draw_frame(title: str, text: str, image: bytes | None) -> bytes:
+    """Sahna kadri: rasm (yoki to'q ko'k fon) va pastda matn."""
+    with pymupdf.open() as document:
+        page = document.new_page(width=1280, height=720)
+        page.draw_rect(page.rect, color=None, fill=(0.03, 0.1, 0.24))
+        if image:
+            try:
+                page.insert_image(page.rect, stream=image, keep_proportion=False)
+            except Exception:
+                logging.warning("Rasmni kadrga qo'yib bo'lmadi")
+        band = pymupdf.Rect(0, 440, 1280, 720)
+        page.draw_rect(band, color=None, fill=(0.02, 0.06, 0.16), fill_opacity=0.85)
+        page.insert_htmlbox(
+            band + (50, 20, -50, -20),
+            f"<h2>{html.escape(title)}</h2><p>{html.escape(text)}</p>",
+            css="* {font-family: sans-serif; color: #ffffff; text-align: center;} "
+            "h2 {font-size: 42px; color: #00d4ff; margin: 0;} p {font-size: 30px;}",
+        )
+        return page.get_pixmap().tobytes("png")
+
+
+async def run_ffmpeg(*args: str) -> None:
+    process = await asyncio.create_subprocess_exec(
+        imageio_ffmpeg.get_ffmpeg_exe(), "-y", "-loglevel", "error", *args,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    try:
+        _, errors = await asyncio.wait_for(process.communicate(), 180)
+    finally:
+        if process.returncode is None:
+            process.kill()
+    if process.returncode != 0:
+        raise RuntimeError(errors.decode(errors="replace")[-500:])
+
+
+async def build_video(scenes: list[tuple[str, str, str]]) -> bytes:
+    with tempfile.TemporaryDirectory() as folder:
+        work = Path(folder)
+        parts = []
+        for index, (title, picture, text) in enumerate(scenes):
+            try:
+                image = (await asyncio.wait_for(generate_ai_image(picture), 60))[0]
+            except Exception:
+                image = None  # rasm chiqmasa, oddiy fon
+            frame, sound, part = (work / f"{index}.{ext}" for ext in ("png", "mp3", "mp4"))
+            frame.write_bytes(draw_frame(title, text, image))
+            voice = VOICES[guess_language(text)]
+            sound.write_bytes(await asyncio.wait_for(speak(text, voice), 60))
+            await run_ffmpeg(
+                "-loop", "1", "-framerate", "10", "-i", str(frame), "-i", str(sound),
+                "-c:v", "libx264", "-preset", "ultrafast", "-tune", "stillimage",
+                "-threads", "1", "-pix_fmt", "yuv420p", "-c:a", "aac", "-ar", "44100",
+                "-ac", "2", "-shortest", str(part),
+            )
+            parts.append(part)
+        listing = work / "list.txt"
+        listing.write_text("".join(f"file '{p.name}'\n" for p in parts), encoding="utf-8")
+        result = work / "video.mp4"
+        await run_ffmpeg("-f", "concat", "-safe", "0", "-i", str(listing), "-c", "copy", str(result))
+        return result.read_bytes()
+
+
+async def make_video(message: Message, topic: str) -> None:
+    if video_lock.locked():
+        await message.answer("Hozir boshqa video tayyorlanyapti. Birozdan keyin qayta urinib ko'ring.")
+        return
+    async with video_lock:
+        await message.answer("🎞 Video tayyorlanyapti, 2-4 daqiqa ketishi mumkin...")
+        try:
+            script = await ask_ai(message.from_user.id, VIDEO_PROMPT + topic, save_history=False)
+            scenes = parse_scenes(script)
+            if not scenes:
+                await message.answer("Ssenariy tuzib bo'lmadi, qayta urinib ko'ring.")
+                return
+            video = await build_video(scenes)
+            await message.answer_video(BufferedInputFile(video, filename="video.mp4"), caption=topic[:900])
+        except Exception:
+            logging.exception("Video yaratishda xato")
+            await message.answer("Video yaratib bo'lmadi. Keyinroq qayta urinib ko'ring.")
+
+
+# ---------- PREMIUM: ANIMATSIYA (kod bilan chiziladi) ----------
+CARTOON_PROMPT = """Quyidagi g'oyadan iliq, mehribon qisqa multfilm ssenariysi tuz: 5 ta sahna.
+Tuzilishi: 1) keng plan, qahramon yolg'iz yoki kutmoqda; 2) kutilmagan narsa paydo bo'ladi;
+3) harakat (yugurish, yordam); 4) yaqin planda hissiy lahza (quchoqlash yoki sovg'a);
+5) keng planda iliq yakun. FAQAT JSON qaytar:
+{"scenes": [{"bg": "autumn", "shot": "wide", "crowd": true, "shout": "",
+  "speaker": "girl", "text": "Bugun ham kech bo'ldi...",
+  "actors": [{"kind": "girl", "from": 65, "to": 65, "action": "stand", "item": "none"}]}]}
+bg: autumn, spring, winter, night, room
+shot: wide, medium, close
+crowd: orqada odamlar yursinmi (true/false)
+shout: ekranda chiqadigan qisqa tovush, masalan "Vov!" (yo'q bo'lsa bo'sh)
+speaker: gapirayotgan qahramonning kind'i yoki narrator
+kind: boy, girl, man, woman, grandma, grandpa, cat, dog
+from, to: joyi, -15 dan 115 gacha (0 chap chet, 100 o'ng chet); farq qilsa yurib keladi
+action: stand, wave, jump, happy, sad, run, hug (uy hayvonini quchoqlaydi), give
+item: none, ball, flower, book, bag, gift, umbrella, balloon
+Har sahnada 1-3 qahramon, qahramonlar hamma sahnada bir xil kind bilan. hug uchun bitta odam va
+bitta hayvon bo'lsin. text: foydalanuvchi tilida bitta qisqa gap.
+
+G'oya: """
+
+# kind: (bo'y, palto, soch, shim)
+PEOPLE = {
+    "boy": (0.8, "#3f7fbf", "#4a2c1d", "#2f3f66"),
+    "girl": (0.86, "#b98a55", "#5b2f25", "#4a3450"),
+    "man": (1.0, "#46607a", "#2a1a12", "#2f3644"),
+    "woman": (0.96, "#a8485a", "#3b2016", "#33304a"),
+    "grandma": (0.88, "#8a6fb3", "#d8d4d0", "#54466b"),
+    "grandpa": (0.93, "#6f8450", "#cbc7c2", "#45433f"),
+}
+PETS = {"cat": ("#f0a04b", "#ffe3c2"), "dog": ("#d9a86c", "#fbecd2")}
+# fon: (osmon tepasi, ufq, yer, daraxt ranglari, uchadigan zarralar)
+BACKGROUNDS = {
+    "autumn": ("#8fa6c8", "#ffe2a6", "#e8c49a", ("#e0762f", "#eaa23a", "#c4512f"), "leaf"),
+    "spring": ("#8fc8f0", "#fff0d6", "#cbd9a0", ("#f2a7c0", "#f7c4d4", "#8cc474"), "petal"),
+    "winter": ("#8294b8", "#e8eef8", "#e6ecf4", ("#c9d8e8", "#e4eef8", "#aebfd6"), "snow"),
+    "night": ("#0f1740", "#4a4f86", "#4d5470", ("#2e4a55", "#38586a", "#243a48"), "star"),
+    "room": ("#f3d9b4", "#f8e6c8", "#b9855c", (), "none"),
+}
+ACTIONS = {"stand", "wave", "jump", "happy", "sad", "run", "hug", "give"}
+ITEMS = {"none", "ball", "flower", "book", "bag", "gift", "umbrella", "balloon"}
+SHOTS = {"wide": (1.12, 1.2), "medium": (1.32, 1.42), "close": (1.68, 1.8)}
+# ovoz balandligi va tezligi: kim gapirayotganiga qarab
+VOICE_STYLE = {
+    "girl": ("f", "+22Hz", "+0%"), "boy": ("m", "+30Hz", "+0%"), "woman": ("f", "+0Hz", "+0%"),
+    "man": ("m", "+0Hz", "+0%"), "grandma": ("f", "-8Hz", "-12%"), "grandpa": ("m", "-18Hz", "-12%"),
+}
+SPEAKERS = {
+    "uz": {"f": "uz-UZ-MadinaNeural", "m": "uz-UZ-SardorNeural"},
+    "ru": {"f": "ru-RU-SvetlanaNeural", "m": "ru-RU-DmitryNeural"},
+    "en": {"f": "en-US-JennyNeural", "m": "en-US-GuyNeural"},
+}
+WORLD_W, WORLD_H, GROUND = 1600, 900, 770
+OUT_W, OUT_H, FPS = 1280, 720, 15
+INK, SKIN = "#4a2a20", "#f6c9a4"
+
+
+def parse_story(answer: str) -> list[dict]:
+    """AI yozgan JSON'ni tekshiradi: noma'lum qiymatlar o'rniga oddiylari qo'yiladi."""
+    try:
+        scenes = json.loads(answer[answer.index("{") : answer.rindex("}") + 1])["scenes"]
+    except (ValueError, KeyError, TypeError):
+        return []
+
+    def pick(value, allowed, default):
+        return value if isinstance(value, str) and value in allowed else default
+
+    def position(value, default):
+        return max(-15, min(115, value)) if isinstance(value, (int, float)) else default
+
+    result = []
+    for scene in scenes[:6] if isinstance(scenes, list) else []:
+        if not isinstance(scene, dict) or not str(scene.get("text", "")).strip():
+            continue
+        actors = []
+        raw = scene.get("actors")
+        for index, actor in enumerate(raw[:3] if isinstance(raw, list) else []):
+            if isinstance(actor, dict):
+                end = position(actor.get("to"), 35 + index * 25)
+                actors.append({
+                    "kind": pick(actor.get("kind"), PEOPLE.keys() | PETS.keys(), "girl"),
+                    "from": position(actor.get("from"), end),
+                    "to": end,
+                    "action": pick(actor.get("action"), ACTIONS, "stand"),
+                    "item": pick(actor.get("item"), ITEMS, "none"),
+                })
+        result.append({
+            "bg": pick(scene.get("bg"), BACKGROUNDS, "autumn"),
+            "shot": pick(scene.get("shot"), SHOTS, "wide"),
+            "crowd": scene.get("crowd") is True,
+            "shout": str(scene.get("shout") or "")[:14],
+            "speaker": pick(scene.get("speaker"), VOICE_STYLE, "narrator"),
+            "text": str(scene["text"]).strip()[:160],
+            "actors": actors,
+        })
+    return result
+
+
+def ellipse(d, x, y, rx, ry, fill, outline=None, width=4):
+    d.ellipse([x - rx, y - ry, x + rx, y + ry], fill=fill, outline=outline, width=width)
+
+
+def limb(d, points, color, width):
+    """Konturli qo'l yoki oyoq."""
+    for fill, w in ((INK, width + 8), (color, width)):
+        d.line(points, fill=fill, width=int(w), joint="curve")
+        for x, y in (points[0], points[-1]):
+            ellipse(d, x, y, w / 2, w / 2, fill)
+
+
+def draw_background(name: str) -> Image.Image:
+    top, horizon, floor, trees, _ = BACKGROUNDS[name]
+    rnd = random.Random(name)
+    column = Image.new("RGB", (1, 2))
+    column.putpixel((0, 0), ImageColor.getrgb(top))
+    column.putpixel((0, 1), ImageColor.getrgb(horizon))
+    image = column.resize((WORLD_W, WORLD_H), Image.Resampling.BILINEAR)
+    d = ImageDraw.Draw(image)
+    if name == "room":
+        d.rectangle([180, 130, 640, 470], fill="#fff6e6", outline="#a87850", width=16)
+        d.rectangle([210, 160, 610, 440], fill="#a9dcff")
+        d.line([410, 160, 410, 440], fill="#fff6e6", width=14)
+        d.rounded_rectangle([1060, 470, 1500, 700], 70, fill="#d5705f", outline=INK, width=5)
+        d.rectangle([0, 660, WORLD_W, WORLD_H], fill=floor)
+        for x in range(0, WORLD_W, 180):
+            d.line([x, 660, x - 120, WORLD_H], fill="#a2714c", width=4)
+        return image
+    # uzoqdagi shahar va quyosh (oy), keyin xiralashtiriladi
+    sun = "#fdf6d0" if name == "night" else "#fff3c4"
+    ellipse(d, 560, 250, 90, 90, sun)
+    x = -30
+    while x < WORLD_W:
+        w, h = rnd.randint(90, 170), rnd.randint(170, 430)
+        shade = "#2c3566" if name == "night" else rnd.choice(("#93a3bd", "#a9b4c6", "#8797b4"))
+        d.rectangle([x, 620 - h, x + w, 620], fill=shade)
+        for wx in range(x + 16, x + w - 24, 34):
+            for wy in range(640 - h, 590, 46):
+                if rnd.random() < 0.55:
+                    d.rectangle([wx, wy, wx + 14, wy + 22], fill="#ffe9b0")
+        x += w + rnd.randint(6, 30)
+    image = image.filter(ImageFilter.GaussianBlur(3))
+    d = ImageDraw.Draw(image)
+    for tx in (80, 330, 1270, 1520):  # daraxtlar
+        limb(d, [(tx, 660), (tx + rnd.randint(-8, 8), 400)], "#8a5436", 24)
+        for _ in range(26):
+            r = rnd.randint(45, 85)
+            ellipse(d, tx + rnd.randint(-150, 150), 320 + rnd.randint(-110, 90), r, r * 0.85, rnd.choice(trees))
+    for lx in (230, 800, 1400):  # chiroqlar
+        d.line([lx, 660, lx, 400], fill="#4b4a58", width=10)
+        ellipse(d, lx, 390, 24, 30, "#ffe7a0", "#4b4a58", 6)
+    d.rectangle([0, 620, WORLD_W, WORLD_H], fill=floor)
+    d.rectangle([0, 620, WORLD_W, 645], fill="#c9a882" if name == "autumn" else "#b7bcc6")
+    d.rectangle([0, 850, WORLD_W, WORLD_H], fill="#8d8f9c")
+    for _ in range(260 if name != "night" else 40):  # yerdagi barglar
+        px, py = rnd.randint(0, WORLD_W), rnd.randint(655, 880)
+        ellipse(d, px, py, rnd.randint(5, 11), rnd.randint(3, 6), rnd.choice(trees))
+    return image
+
+
+def light_overlay(name: str) -> Image.Image:
+    """Iliq nur, quyosh nurlari va chetlardagi soya (bir marta tayyorlanadi)."""
+    warm = Image.new("RGBA", (OUT_W, OUT_H), (0, 0, 0, 0))
+    d = ImageDraw.Draw(warm)
+    if name != "night":
+        for end in range(-300, 1500, 230):
+            d.polygon([(450, 180), (end, 720), (end + 90, 720)], fill=(255, 226, 150, 34))
+        ellipse(d, 450, 190, 230, 200, (255, 220, 140, 55))
+    warm = warm.filter(ImageFilter.GaussianBlur(28))
+    edge = Image.new("L", (OUT_W, OUT_H), 85)
+    ImageDraw.Draw(edge).ellipse([-120, -110, OUT_W + 120, OUT_H + 110], fill=0)
+    shade = Image.new("RGBA", (OUT_W, OUT_H), (30, 18, 40, 0))
+    shade.putalpha(edge.filter(ImageFilter.GaussianBlur(70)))
+    return Image.alpha_composite(warm, shade)
+
+
+def draw_crowd(d, clock: float) -> None:
+    """Orqada o'tib ketayotgan odamlar soyasi."""
+    for i in range(9):
+        direction = 1 if i % 2 else -1
+        x = (i * 211 + direction * clock * (70 + i * 9)) % 1900 - 150
+        s = 0.8 + (i % 3) * 0.08
+        step = math.sin(clock * 6 + i) * 24 * s
+        color = ("#4a5272", "#5a5f78", "#3d4668")[i % 3]
+        for side in (-1, 1):
+            d.line([(x, 590), (x + step * side, 668)], fill=color, width=int(20 * s))
+        d.rounded_rectangle([x - 32 * s, 650 - 200 * s, x + 32 * s, 600], 24, fill=color)
+        ellipse(d, x, 650 - 228 * s, 28 * s, 30 * s, color)
+
+
+def draw_item(d: ImageDraw.ImageDraw, item: str, x: float, y: float) -> None:
+    k = 1.7
+    x, y = x / k, y / k
+    def circle(cx, cy, r, color):
+        d.ellipse([(cx - r) * k, (cy - r) * k, (cx + r) * k, (cy + r) * k], fill=color)
+
+    def poly(color, *points):
+        d.polygon([(px * k, py * k) for px, py in points], fill=color)
+
+    def line(x1, y1, x2, y2, color, width):
+        d.line([x1 * k, y1 * k, x2 * k, y2 * k], fill=color, width=int(width * k))
+
+    if item == "ball":
+        circle(x, y, 18, "#ff5a5f")
+        circle(x - 6, y - 6, 5, "#ffffff")
+    elif item == "flower":
+        line(x, y, x, y + 30, "#3f8f3f", 4)
+        for i in range(6):
+            circle(x + 11 * math.cos(i), y + 11 * math.sin(i), 8, "#ff77b7")
+        circle(x, y, 7, "#ffd84d")
+    elif item == "book":
+        poly("#3d6fd1", (x - 22, y - 14), (x + 22, y - 14), (x + 22, y + 16), (x - 22, y + 16))
+        line(x, y - 14, x, y + 16, "#ffffff", 3)
+    elif item == "bag":
+        line(x - 10, y - 4, x, y - 20, "#5a3a22", 4)
+        line(x + 10, y - 4, x, y - 20, "#5a3a22", 4)
+        poly("#b5793f", (x - 18, y - 6), (x + 18, y - 6), (x + 23, y + 26), (x - 23, y + 26))
+    elif item == "gift":
+        poly("#e8543f", (x - 20, y - 16), (x + 20, y - 16), (x + 20, y + 20), (x - 20, y + 20))
+        line(x, y - 16, x, y + 20, "#ffd84d", 6)
+        line(x - 20, y, x + 20, y, "#ffd84d", 6)
+    elif item == "umbrella":
+        line(x, y, x, y - 165, "#4a4a4a", 4)
+        d.pieslice([(x - 70) * k, (y - 205) * k, (x + 70) * k, (y - 115) * k], 180, 360, fill="#ffb703")
+    elif item == "balloon":
+        line(x, y, x + 10, y - 80, "#666666", 2)
+        circle(x + 10, y - 108, 30, "#8e5bd6")
+
+
+def draw_person(d, actor, x, pose, hand_target=None):
+    """Odamni chizadi. Qaytaradi: (qo'l nuqtasi, quchoq uchun old qo'llarni chizuvchi funksiya)."""
+    scale, coat, hair, pants = PEOPLE[actor["kind"]]
+    action, facing, clock = pose["action"], pose["facing"], pose["clock"]
+    walking, female = pose["walking"], actor["kind"] in ("girl", "woman", "grandma")
+    speed = 13 if action == "run" else 8
+    step = math.sin(clock * speed) * (60 if action == "run" else 38) if walking else 0
+    lift = abs(math.sin(clock * 6)) * 55 if action == "jump" and not walking else 0
+    bob = abs(math.sin(clock * speed)) * 10 if walking else math.sin(clock * 2.4) * 3
+    lean = -10 if action == "hug" and pose["t"] > 0.35 else 0
+
+    def at(dx, dy):
+        return x + dx * scale * facing, GROUND - lift - (dy + (bob if dy > 100 else 0)) * scale
+
+    def circle(dx, dy, r, fill, outline=None):
+        ellipse(d, *at(dx, dy), r * scale, r * scale, fill, outline)
+
+    ellipse(d, x, GROUND + 6, 90 * scale, 18 * scale, "#8a6a60")
+    for side in (-1, 1):
+        foot = (side * 30 + step * side, 14 + max(0, step * side) * 0.3)
+        limb(d, [at(side * 22, 130), at(*foot)], pants, 34 * scale)
+        ellipse(d, *at(foot[0] + 10, foot[1] - 4), 30 * scale, 17 * scale, "#4a2f28", INK)
+    head_y = 385 + lean
+    if female and actor["kind"] != "grandma":  # uzun soch orqada
+        sway = math.sin(clock * 2 + x) * 6
+        d.polygon([at(-80, head_y + 30), at(80, head_y + 30), at(98 + sway, 175), at(30, 210), at(-30, 210), at(-98 + sway, 175)], fill=hair, outline=INK)
+    wrist = (-78 - step * 0.5, 165)
+    limb(d, [at(-50, 285), at(-78, 225), at(*wrist)], coat, 32 * scale)
+    circle(*wrist, 19, SKIN, INK)
+    d.polygon([at(-55, 305), at(55, 305), at(84, 105), at(-84, 105)], fill=coat, outline=INK, width=5)
+    for dy in (235, 195, 155):
+        circle(20, dy, 8, "#5a3a28")
+    d.line([at(0, 260), at(0, 108)], fill=INK, width=3)
+    # sharf
+    d.rounded_rectangle([x - 52 * scale, at(0, 325)[1], x + 52 * scale, at(0, 280)[1]], 18, fill="#c9452f", outline=INK, width=4)
+    d.polygon([at(2, 290), at(40, 290), at(46, 175), at(8, 175)], fill="#c9452f", outline=INK)
+    for dy in (262, 232, 202):
+        d.line([at(6, dy), at(43, dy)], fill="#fff0da", width=int(11 * scale))
+    # bosh
+    circle(0, head_y, 95, hair, INK)
+    circle(-70, head_y - 12, 17, SKIN, INK)
+    ellipse(d, *at(8, head_y - 14), 80 * scale, 76 * scale, SKIN, INK)
+    d.chord([*(v - 86 * scale for v in at(4, head_y + 8)), *(v + 86 * scale for v in at(4, head_y + 8))], 195, 345, fill=hair)
+    if actor["kind"] == "grandma":
+        circle(-50, head_y + 82, 36, hair, INK)
+    closed = action in ("hug", "happy") and pose["t"] > 0.45 or (clock * 0.9 + x / 200) % 3 < 0.12
+    for ex in (-18, 45):
+        cx, cy = at(ex, head_y - 14)
+        if closed:
+            d.arc([cx - 17 * scale, cy - 8 * scale, cx + 17 * scale, cy + 18 * scale], 200, 340, fill=INK, width=6)
+        else:
+            ellipse(d, cx, cy, 15 * scale, 19 * scale, INK)
+            ellipse(d, cx, cy + 6 * scale, 10 * scale, 9 * scale, "#8a4b2f")
+            ellipse(d, cx + 5 * scale, cy - 7 * scale, 6 * scale, 6 * scale, "#ffffff")
+            ellipse(d, cx - 5 * scale, cy + 7 * scale, 3 * scale, 3 * scale, "#ffffff")
+        brow = 8 if action == "sad" else 0
+        d.line([(cx - 16 * scale, cy - (30 - brow * (ex > 0)) * scale), (cx + 16 * scale, cy - (30 - brow * (ex < 0)) * scale)], fill=hair if actor["kind"][:5] != "grand" else "#9a948e", width=5)
+        if actor["kind"] in ("girl", "grandma", "grandpa"):
+            ellipse(d, cx, cy, 29 * scale, 29 * scale, None, "#5a3a30", 5)
+    if actor["kind"] in ("girl", "grandma", "grandpa"):
+        d.line([at(2, head_y - 12), at(25, head_y - 12)], fill="#5a3a30", width=5)
+    for ex in (-38, 66):
+        ellipse(d, *at(ex, head_y - 44), 16 * scale, 9 * scale, "#f59c8c")
+    mx, my = at(17, head_y - 52)
+    talk = pose["mouth"]
+    if talk > 0.08:
+        ellipse(d, mx, my + 4, 15 * scale, (5 + 17 * talk) * scale, "#8a2f2c", INK, 3)
+    elif action == "sad":
+        d.arc([mx - 18, my, mx + 18, my + 24], 200, 340, fill=INK, width=6)
+    else:
+        d.chord([mx - 20 * scale, my - 18 * scale, mx + 20 * scale, my + 14 * scale], 10, 170, fill="#a83c35", outline=INK, width=3)
+    # old qo'l
+    elbow, hand = (84, 228), (90 + step * -0.5, 165)
+    if action == "wave":
+        elbow, hand = (105, 280), (130 + math.sin(clock * 9) * 26, 375)
+    elif action in ("jump", "happy"):
+        elbow, hand = (105, 290), (120, 385)
+    elif action == "give" or actor["item"] != "none":
+        elbow, hand = (88, 215), (125, 220)
+    if action == "hug":
+        k = min(1.0, max(0.0, (pose["t"] - 0.2) * 3))
+        elbow, hand = (90 + 25 * k, 225 - 45 * k), (95 + 40 * k, 170 + 35 * k)
+
+        def arms():
+            limb(d, [at(50, 285), at(*elbow), at(*hand)], coat, 36 * scale)
+            circle(*hand, 21, SKIN, INK)
+            limb(d, [at(-45, 280), at(-20, 170 + 20 * (1 - k)), at(40 * k - 20, 150)], coat, 34 * scale)
+            circle(40 * k - 20, 150, 21, SKIN, INK)
+
+        return at(*hand), arms
+    limb(d, [at(50, 285), at(*elbow), at(*hand)], coat, 32 * scale)
+    circle(*hand, 19, SKIN, INK)
+    return at(*hand), None
+
+
+def draw_pet(d, actor, x, pose, held=None):
+    """It yoki mushuk. held berilsa, hayvon quchoqda turgan holatda chiziladi."""
+    fur, light = PETS[actor["kind"]]
+    clock, facing = pose["clock"], pose["facing"]
+    walking = pose["walking"] and held is None
+    lift = abs(math.sin(clock * 11)) * 26 if walking else 0
+    if pose["action"] in ("jump", "happy") and held is None and not walking:
+        lift = abs(math.sin(clock * 6)) * 45
+
+    def at(dx, dy):
+        return x + dx * facing, GROUND - lift - dy
+
+    def shape(dx, dy, rx, ry, fill, outline=INK):
+        ellipse(d, *at(dx, dy), rx, ry, fill, outline)
+
+    def head(hx, hy):
+        if actor["kind"] == "cat":
+            for side in (-1, 1):
+                d.polygon([at(hx + side * 18, hy + 44), at(hx + side * 58, hy + 90), at(hx + side * 58, hy + 14)], fill=fur, outline=INK)
+        shape(hx, hy, 66, 60, fur)
+        shape(hx + 14, hy - 20, 40, 30, light, None)
+        if actor["kind"] == "dog":
+            flap = math.sin(clock * (11 if walking else 3)) * (14 if walking else 4)
+            for side in (-1, 1):
+                shape(hx + side * 62, hy - 6 + flap, 24, 50, "#a8714a")
+        happy = held is not None or pose["action"] in ("happy", "jump")
+        for side in (-1, 1):
+            cx, cy = at(hx + 6 + side * 24, hy + 10)
+            if happy:
+                d.arc([cx - 13, cy - 6, cx + 13, cy + 16], 200, 340, fill=INK, width=6)
+            else:
+                ellipse(d, cx, cy, 9, 11, INK)
+                ellipse(d, cx + 3, cy - 4, 3, 3, "#ffffff")
+        tx, ty = at(hx + 14, hy - 38)
+        ellipse(d, tx, ty + 8 + math.sin(clock * 9) * 4, 12, 20, "#f4828c", INK, 3)
+        shape(hx + 14, hy - 12, 15, 11, "#4a2a20")
+
+    wag = math.sin(clock * 10) * 30
+    if held is not None:  # o'tirgan holatda, quchoqda
+        limb(d, [at(-45, 70), at(-110, 80 + wag)], fur, 26)
+        shape(0, 90, 78, 100, fur)
+        shape(12, 76, 48, 72, light, None)
+        for side in (-1, 1):
+            shape(side * 38, 4, 34, 22, light)
+        head(-12, 180)
+    else:
+        swing = math.sin(clock * 11) * 40 if walking else 0
+        limb(d, [at(-85, 110), at(-145, 150 + wag)], fur, 24)
+        for leg, k in ((-70, 1), (-35, -1), (45, -1), (80, 1)):
+            limb(d, [at(leg, 75), at(leg + swing * k, 14)], fur, 26)
+            shape(leg + swing * k + 6, 10, 19, 12, light)
+        shape(-5, 95, 110, 62, fur)
+        shape(20, 75, 72, 34, light, None)
+        head(92, 160)
+    return at(92, 130), None
+
+
+def draw_scene_frame(background, soft, scene, t: float, clock: float, mouth: float):
+    """Bitta kadr. t: sahna ulushi (0..1), mouth: ovoz balandligi (0..1)."""
+    close = scene["shot"] == "close"
+    image = (soft if close else background).copy()
+    d = ImageDraw.Draw(image)
+    if scene["crowd"] and scene["bg"] != "room" and not close:
+        draw_crowd(d, clock)
+
+    move = min(1.0, t / 0.65)
+    move = move * move * (3 - 2 * move)
+    actors = scene["actors"]
+    places = [(a["from"] + (a["to"] - a["from"]) * move) * 12 + 200 for a in actors]
+    hugger = next((i for i, a in enumerate(actors) if a["action"] == "hug" and a["kind"] in PEOPLE), None)
+    pet = next((i for i, a in enumerate(actors) if a["kind"] in PETS), None)
+    hugging = hugger is not None and pet is not None
+    hands, front = {}, None
+    order = sorted(range(len(actors)), key=lambda i: (hugging and i == pet, i))
+    for index in order:
+        actor, x = actors[index], places[index]
+        walking = abs(actor["to"] - actor["from"]) > 3 and t < 0.65
+        others = [p for i, p in enumerate(places) if i != index]
+        if walking:
+            facing = 1 if actor["to"] > actor["from"] else -1
+        else:
+            facing = -1 if others and min(others, key=lambda p: abs(p - x)) < x else 1
+        pose = {
+            "action": actor["action"], "facing": facing, "clock": clock, "t": t, "walking": walking,
+            "mouth": mouth if scene["speaker"] == actor["kind"] else 0,
+        }
+        if actor["kind"] in PEOPLE:
+            hands[index], arms = draw_person(d, actor, x, pose)
+            front = arms or front
+        elif hugging and index == pet:
+            # yugurib kelib quchoqqa sakraydi
+            jump = min(1.0, max(0.0, (t - 0.15) / 0.3))
+            target = places[hugger] - 85
+            px = x + (target - x) * jump
+            height = 5 * jump + math.sin(math.pi * jump) * 110
+            pose["walking"] = jump == 0 and walking
+            pose["facing"] = 1 if jump >= 1 or places[hugger] > x else -1
+            if jump >= 0.98:
+                layer_pose = dict(pose, clock=clock)
+                draw_pet(ShiftDraw(d, -height), actor, px, layer_pose, held=True)
+            else:
+                draw_pet(ShiftDraw(d, -height), actor, px, pose)
+            if front:
+                front()
+        else:
+            hands[index], _ = draw_pet(d, actor, x, pose)
+    if front and not hugging:
+        front()
+
+    for index, actor in enumerate(actors):
+        if actor["item"] == "none" or index not in hands:
+            continue
+        x, y = hands[index]
+        others = [h for i, h in hands.items() if i != index]
+        if actor["action"] == "give" and others:
+            tx, ty = min(others, key=lambda h: abs(h[0] - x))
+            k = min(1.0, max(0.0, (t - 0.65) * 4))
+            x, y = x + (tx - x) * k, y + (ty - y) * k - math.sin(math.pi * k) * 90
+        draw_item(d, actor["item"], x, y)
+
+    _, _, _, trees, particle = BACKGROUNDS[scene["bg"]]
+    if hugging and t > 0.5:
+        particle = "heart"
+    for i in range(46 if particle != "none" else 0):
+        px = (i * 197 + math.sin(clock * 1.7 + i) * 40 + clock * 25) % 1650
+        py = (i * 139 + clock * (50 + i % 5 * 16)) % 900
+        r = 7 + i % 4 * 3
+        if particle in ("leaf", "petal"):
+            a = clock * 2 + i
+            c, s = math.cos(a) * r, math.sin(a) * r
+            d.polygon([(px + c, py + s), (px - s / 2, py + c / 2), (px - c, py - s), (px + s / 2, py - c / 2)], fill=trees[i % len(trees)])
+        elif particle == "snow":
+            ellipse(d, px, py, r / 2, r / 2, "#ffffff")
+        elif particle == "star" and i < 30:
+            ellipse(d, (i * 197) % 1600, (i * 71) % 300, 2 + abs(math.sin(clock * 3 + i)) * 3, 3, "#fff3b0")
+        elif particle == "heart" and i < 12:
+            hx = places[hugger] - 250 + (i * 89) % 500
+            hy = 560 - (i * 67 + clock * 90) % 420
+            for side in (-1, 1):
+                ellipse(d, hx + side * r * 0.55, hy, r * 0.65, r * 0.65, "#ef5d78")
+            d.polygon([(hx - r * 1.18, hy + 3), (hx + r * 1.18, hy + 3), (hx, hy + r * 1.6)], fill="#ef5d78")
+
+    # kamera
+    start, end = SHOTS[scene["shot"]]
+    zoom = start + (end - start) * t
+    w, h = WORLD_W / zoom, WORLD_H / zoom
+    focus = places[hugger] - 30 if hugging else (sum(places) / len(places) if places else 800)
+    cx = min(WORLD_W - w / 2, max(w / 2, focus if scene["shot"] != "wide" else 800))
+    cy = min(WORLD_H - h / 2, max(h / 2, 500))
+    return image.resize((OUT_W, OUT_H), Image.Resampling.BILINEAR, box=(cx - w / 2, cy - h / 2, cx + w / 2, cy + h / 2))
+
+
+class ShiftDraw:
+    """ImageDraw ustidan vertikal siljitib chizadi (sakrash uchun)."""
+
+    def __init__(self, draw, dy: float):
+        self.draw, self.dy = draw, dy
+
+    def __getattr__(self, name):
+        method = getattr(self.draw, name)
+
+        def shifted(xy, *args, **kwargs):
+            if isinstance(xy[0], (int, float)):
+                xy = [v + (self.dy if i % 2 else 0) for i, v in enumerate(xy)]
+            else:
+                xy = [(px, py + self.dy) for px, py in xy]
+            return method(xy, *args, **kwargs)
+
+        return shifted
+
+
+def text_layer(text: str, size: int, color: str, box: tuple) -> Image.Image:
+    """Qora konturli yozuv (subtitr va 'Vov!' uchun)."""
+    with pymupdf.open() as document:
+        page = document.new_page(width=OUT_W, height=OUT_H)
+        page.insert_htmlbox(
+            pymupdf.Rect(box), f"<p>{html.escape(text)}</p>",
+            css=f"* {{font-family: sans-serif; color: {color}; text-align: center;}} "
+            f"p {{font-size: {size}px; font-weight: bold; margin: 0;}}",
+        )
+        letters = Image.open(io.BytesIO(page.get_pixmap(alpha=True).tobytes("png"))).convert("RGBA")
+    alpha = letters.getchannel("A")
+    result = Image.new("RGBA", letters.size, (45, 20, 25, 0))
+    result.putalpha(alpha.filter(ImageFilter.MaxFilter(7)))
+    result.alpha_composite(letters)
+    return result
+
+
+def mouth_levels(sound: Path) -> list[float]:
+    """Har bir kadr uchun ovoz balandligi: og'iz shunga qarab ochiladi."""
+    with wave.open(str(sound)) as audio:
+        rate, channels = audio.getframerate(), audio.getnchannels()
+        samples = array.array("h", audio.readframes(audio.getnframes()))[::channels]
+    step = rate // FPS
+    levels = [
+        sum(map(abs, samples[i : i + step : 8])) / max(1, len(samples[i : i + step : 8]))
+        for i in range(0, len(samples), step)
+    ]
+    loudest = max(levels, default=0) or 1
+    return [value / loudest for value in levels]
+
+
+def write_music(path: Path, seconds: float) -> None:
+    """Sokin fon musiqasi (kodning o'zi yaratadi, mualliflik muammosi yo'q)."""
+    rate = 22050
+    chords = [(261.6, 329.6, 392.0), (220.0, 261.6, 329.6), (174.6, 220.0, 261.6), (196.0, 246.9, 293.7)]
+    data = array.array("h")
+    for i in range(int(seconds * rate)):
+        time_s = i / rate
+        chord = chords[int(time_s / 2.4) % 4]
+        beat = time_s % 0.4
+        note = chord[int(time_s / 0.4) % 3] * 2
+        value = sum(math.sin(2 * math.pi * f * time_s) for f in chord) * 0.22
+        value += math.sin(2 * math.pi * note * time_s) * math.exp(-beat * 9) * 0.8
+        fade = min(1.0, time_s, max(0.0, seconds - time_s))
+        data.append(int(value * fade * 5000))
+    with wave.open(str(path), "wb") as music:
+        music.setnchannels(1)
+        music.setsampwidth(2)
+        music.setframerate(rate)
+        music.writeframes(data.tobytes())
+
+
+def render_scene(scene: dict, sound: Path, seconds: float, output: Path) -> None:
+    """Kadrlarni chizib, to'g'ridan-to'g'ri ffmpeg'ga uzatadi (xotira kam ketadi)."""
+    background = draw_background(scene["bg"])
+    soft = background.filter(ImageFilter.GaussianBlur(7))
+    light = light_overlay(scene["bg"])
+    subtitle = text_layer(scene["text"], 34, "#ffffff", (90, 620, OUT_W - 90, 710))
+    shout = text_layer(scene["shout"], 64, "#ffd34d", (90, 90, 560, 200)) if scene["shout"] else None
+    mouths = mouth_levels(sound)
+    total = int(seconds * FPS)
+    process = subprocess.Popen(
+        [
+            imageio_ffmpeg.get_ffmpeg_exe(), "-y", "-loglevel", "error",
+            "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{OUT_W}x{OUT_H}", "-r", str(FPS), "-i", "-",
+            "-i", str(sound), "-c:v", "libx264", "-preset", "veryfast", "-crf", "24", "-threads", "1",
+            "-x264-params", "rc-lookahead=10:ref=1", "-pix_fmt", "yuv420p", "-af", "apad",
+            "-c:a", "aac", "-ar", "44100", "-ac", "2", "-t", f"{total / FPS:.3f}", str(output),
+        ],
+        stdin=subprocess.PIPE,
+    )
+    try:
+        for number in range(total):
+            clock = number / FPS
+            mouth = mouths[number] if number < len(mouths) else 0
+            frame = draw_scene_frame(background, soft, scene, number / total, clock, mouth)
+            frame.paste(light, (0, 0), light)
+            if shout and 0.5 < clock < 2.2:
+                frame.paste(shout, (0, int(math.sin(clock * 14) * 5)), shout)
+            frame.paste(subtitle, (0, 0), subtitle)
+            process.stdin.write(frame.tobytes())
+        process.stdin.close()
+        if process.wait(timeout=300) != 0:
+            raise RuntimeError("ffmpeg xatosi")
+    finally:
+        if process.poll() is None:
+            process.kill()
+
+
+async def scene_voice(scene: dict) -> bytes:
+    language = guess_language(scene["text"])
+    gender, pitch, rate = VOICE_STYLE.get(scene["speaker"], ("f", "+0Hz", "-5%"))
+    voice = SPEAKERS[language][gender]
+    return await asyncio.wait_for(speak(scene["text"], voice, pitch=pitch, rate=rate), 60)
+
+
+async def build_cartoon(scenes: list[dict]) -> bytes:
+    with tempfile.TemporaryDirectory() as folder:
+        work = Path(folder)
+        parts, length = [], 0.0
+        for index, scene in enumerate(scenes):
+            sound, wav, part = (work / f"{index}.{ext}" for ext in ("mp3", "wav", "mp4"))
+            sound.write_bytes(await scene_voice(scene))
+            await run_ffmpeg("-i", str(sound), "-af", "adelay=400:all=1", "-ar", "44100", "-ac", "2", str(wav))
+            with wave.open(str(wav)) as audio:
+                seconds = audio.getnframes() / audio.getframerate()
+            seconds = max(3.6, min(10.0, seconds + 0.7))
+            await asyncio.to_thread(render_scene, scene, wav, seconds, part)
+            parts.append(part)
+            length += seconds
+        listing, joined, music, result = (work / n for n in ("list.txt", "joined.mp4", "music.wav", "cartoon.mp4"))
+        listing.write_text("".join(f"file '{p.name}'\n" for p in parts), encoding="utf-8")
+        await run_ffmpeg("-f", "concat", "-safe", "0", "-i", str(listing), "-c", "copy", str(joined))
+        await asyncio.to_thread(write_music, music, length)
+        await run_ffmpeg(
+            "-i", str(joined), "-i", str(music), "-filter_complex",
+            "[1:a]volume=0.35[m];[0:a][m]amix=inputs=2:duration=first:normalize=0[a]",
+            "-map", "0:v", "-map", "[a]", "-c:v", "copy", "-c:a", "aac", "-movflags", "+faststart", str(result),
+        )
+        return result.read_bytes()
+
+
+async def make_cartoon(message: Message, idea: str) -> None:
+    if video_lock.locked():
+        await message.answer("Hozir boshqa video tayyorlanyapti. Birozdan keyin qayta urinib ko'ring.")
+        return
+    async with video_lock:
+        await message.answer("🧸 Multfilm chizilyapti. Bu bir necha daqiqa oladi, tayyor bo'lgach yuboraman.")
+        try:
+            answer = await ask_ai(message.from_user.id, CARTOON_PROMPT + idea, save_history=False)
+            scenes = parse_story(answer)
+            if not scenes:
+                await message.answer("Ssenariy tuzib bo'lmadi, qayta urinib ko'ring.")
+                return
+            video = await build_cartoon(scenes)
+            await message.answer_video(
+                BufferedInputFile(video, filename="multfilm.mp4"), caption=idea[:900],
+                width=OUT_W, height=OUT_H,
+            )
+        except Exception:
+            logging.exception("Multfilm xatosi")
+            await message.answer("Multfilmni yaratib bo'lmadi. Keyinroq qayta urinib ko'ring.")
+
+
+# ---------- PREMIUM: REFERAT ----------
+REFERAT_PROMPT = """Quyidagi mavzuda to'liq referat yoz (taxminan 1200 so'z), foydalanuvchi tilida.
+Tuzilishi: "# Mavzu nomi", "## Reja", "## Kirish", uchta asosiy bo'lim ("## ..."), "## Xulosa".
+Ro'yxatlar "- " bilan boshlansin, jadval ishlatma. Mavjud bo'lmagan manba yoki raqamni o'ylab topma.
+
+Mavzu: """
+
+
+async def make_referat(message: Message, topic: str) -> None:
+    await message.answer("📝 Referat yozilyapti, biroz kuting...")
+    try:
+        text = await ask_ai(message.from_user.id, REFERAT_PROMPT + topic, save_history=False)
+        if "## " not in text:
+            await send_long_message(message, text)
+            return
+        for ext in ("pdf", "docx"):
+            data = build_file(f"referat.{ext}", text)
+            await message.answer_document(BufferedInputFile(data, filename=f"referat.{ext}"))
+    except Exception:
+        logging.exception("Referat xatosi")
+        await message.answer("Referat tayyorlab bo'lmadi. Qayta urinib ko'ring.")
+
+
+async def handle_premium_text(message: Message, mode: str) -> None:
+    """Premium rejimda yuborilgan matn. Obuna shu yerda ham tekshiriladi."""
+    if not await is_premium(message.from_user.id):
+        await show_premium(message, message.from_user.id)
+        return
+    _, feature, *extra = mode.split(":")
+    if feature == "video":
+        await make_video(message, message.text)
+    elif feature == "multfilm":
+        await make_cartoon(message, message.text)
+    elif feature == "referat":
+        await make_referat(message, message.text)
+    elif feature == "ovoz" and extra and extra[0] in PREMIUM_VOICES:
+        await make_voiceover(message, extra[0])
+
+
+# ---------- PREMIUM: HANDLERLAR ----------
+@dp.message(Command("premium"))
+@dp.message(F.text == BTN_PREMIUM)
+async def cmd_premium(message: Message) -> None:
+    pending_mode.pop(message.from_user.id, None)
+    await show_premium(message, message.from_user.id)
+
+
+@dp.message(Command("yaratvideo"))
+async def cmd_make_video(message: Message) -> None:
+    await start_premium_feature(message, message.from_user.id, "video")
+
+
+@dp.message(Command("ovozlashtir"))
+async def cmd_voiceover(message: Message) -> None:
+    await start_premium_feature(message, message.from_user.id, "ovoz")
+
+
+@dp.message(Command("multfilm"))
+async def cmd_cartoon(message: Message) -> None:
+    await start_premium_feature(message, message.from_user.id, "multfilm")
+
+
+@dp.message(Command("referat"))
+async def cmd_referat(message: Message) -> None:
+    await start_premium_feature(message, message.from_user.id, "referat")
+
+
+@dp.callback_query(F.data.startswith("prem:"))
+async def choose_premium_feature(callback: CallbackQuery) -> None:
+    await callback.answer()
+    feature = callback.data.split(":")[1]
+    if feature in ("video", "ovoz", "referat", "multfilm"):
+        await start_premium_feature(callback.message, callback.from_user.id, feature)
+
+
+@dp.callback_query(F.data.startswith("voice:"))
+async def choose_voice(callback: CallbackQuery) -> None:
+    await callback.answer()
+    code = callback.data.split(":")[1]
+    if code not in PREMIUM_VOICES:
+        return
+    if not await is_premium(callback.from_user.id):
+        await show_premium(callback.message, callback.from_user.id)
+        return
+    pending_mode[callback.from_user.id] = f"prem:ovoz:{code}"
+    await callback.message.answer(f"{PREMIUM_VOICES[code][0]} tanlandi. Matnni yuboring (4000 belgigacha).")
+
+
+@dp.callback_query(F.data.startswith("buy:"))
+async def buy_plan(callback: CallbackQuery) -> None:
+    code = callback.data.split(":")[1]
+    if code not in PLANS:
+        await callback.answer()
+        return
+    if not can_sell():
+        await callback.answer("To'lov hozircha yopiq: baza ulanmagan.", show_alert=True)
+        return
+    await callback.answer()
+    name, days, stars, _ = PLANS[code]
+    await callback.message.answer_invoice(
+        title=f"Premium: {name}",
+        description=f"{days} kunlik premium: video, animatsion hikoya, ovozlashtirish, referat.",
+        payload=f"premium:{code}",
+        currency="XTR",
+        prices=[LabeledPrice(label=name, amount=stars)],
+        provider_token="",
+    )
+
+
+@dp.pre_checkout_query()
+async def check_payment(query: PreCheckoutQuery) -> None:
+    code = query.invoice_payload.removeprefix("premium:")
+    ok = (
+        can_sell()
+        and code in PLANS
+        and query.currency == "XTR"
+        and query.total_amount == PLANS[code][2]
+    )
+    await query.answer(ok=ok, error_message=None if ok else "Tarif o'zgargan, /premium dan qayta tanlang.")
+
+
+@dp.message(F.successful_payment)
+async def payment_done(message: Message) -> None:
+    payment = message.successful_payment
+    code = payment.invoice_payload.removeprefix("premium:")
+    if code not in PLANS:
+        return
+    _, days, _, _ = PLANS[code]
+    user_id = message.from_user.id
+    # Bir to'lov ikki marta hisoblanmasin
+    new = await sql(
+        "INSERT INTO payments (charge_id, user_id, stars, days) VALUES ($1, $2, $3, $4) "
+        "ON CONFLICT (charge_id) DO NOTHING RETURNING charge_id",
+        payment.telegram_payment_charge_id,
+        user_id,
+        payment.total_amount,
+        days,
+    )
+    if new:
+        await add_premium(user_id, days * 86400)
+    await message.answer("🎉 Rahmat! Premium yoqildi.")
+    await show_premium(message, user_id)
+    if admin_id():
+        try:
+            await message.bot.send_message(
+                admin_id(),
+                f"💰 {payment.total_amount} ⭐\nuser: {user_id}\nid: {payment.telegram_payment_charge_id}",
+            )
+        except Exception:
+            logging.exception("Adminga xabar yuborilmadi")
+
+
+@dp.message(Command("terms"))
+async def cmd_terms(message: Message) -> None:
+    await message.answer(
+        "Shartlar:\n"
+        "• Premium tanlangan muddatga (7, 30 yoki 365 kun) beriladi, avtomatik uzaytirilmaydi.\n"
+        "• AI xizmatlari vaqtincha ishlamasligi yoki xato javob berishi mumkin.\n"
+        "• To'lov bo'yicha muammo yoki qaytarish so'rovi: /paysupport"
+    )
+
+
+@dp.message(Command("paysupport"))
+async def cmd_paysupport(message: Message) -> None:
+    parts = message.text.split(maxsplit=1)
+    if len(parts) < 2 or not admin_id():
+        await message.answer(
+            "To'lov bo'yicha muammoni shunday yozing:\n/paysupport muammo matni"
+            if admin_id() else "Yordam xizmati hali sozlanmagan."
+        )
+        return
+    await message.bot.send_message(
+        admin_id(), f"🆘 user: {message.from_user.id} ({message.from_user.full_name})\n{parts[1][:3000]}"
+    )
+    await message.answer("Xabaringiz yuborildi, javob berishadi.")
+
+
+@dp.message(Command("refund"))
+async def cmd_refund(message: Message) -> None:
+    """Faqat admin: /refund <to'lov id>"""
+    if message.from_user.id != admin_id():
+        return
+    parts = message.text.split()
+    rows = await sql("SELECT user_id, days FROM payments WHERE charge_id = $1", parts[1]) if len(parts) == 2 else []
+    if not rows:
+        await message.answer("Bunday to'lov topilmadi. Yozing: /refund to'lov_id")
+        return
+    user_id, days = rows[0][0], rows[0][1]
+    try:
+        await message.bot.refund_star_payment(user_id=user_id, telegram_payment_charge_id=parts[1])
+    except Exception as error:
+        await message.answer(f"Qaytarib bo'lmadi: {error}")
+        return
+    await sql("UPDATE premium SET until_ts = until_ts - $1 WHERE user_id = $2", days * 86400, user_id)
+    await message.answer("✅ Yulduzlar qaytarildi, premium muddati kamaytirildi.")
+
+
 @dp.message(Command("fayl"))
 @dp.message(F.text == BTN_FILE)
 async def cmd_file(message: Message) -> None:
@@ -1498,6 +2587,9 @@ async def handle_text(message: Message) -> None:
         await send_long_message(message, answer)
         return
 
+    if mode and mode.startswith("prem:"):
+        await handle_premium_text(message, mode)
+        return
     if mode and mode.startswith("file"):
         await handle_file_request(message, message.text, mode.partition(":")[2])
         return
