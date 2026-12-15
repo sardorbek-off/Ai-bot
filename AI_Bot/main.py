@@ -1372,6 +1372,12 @@ async def choose_ai(callback: CallbackQuery) -> None:
     await callback.message.answer(f"{AI_PROVIDERS[code]['title']} tanlandi. Endi savolingizni yozing.")
 
 
+@dp.message(Command("id"))
+async def cmd_id(message: Message) -> None:
+    if message.from_user:
+        await message.answer(f"Sizning Telegram ID raqamingiz: {message.from_user.id}")
+
+
 @dp.message(Command("reset"))
 async def cmd_reset(message: Message) -> None:
     if message.from_user:
@@ -3231,3 +3237,4 @@ async def main() -> None:
 
 if __name__ == "__main__":
     asyncio.run(main())
+    
