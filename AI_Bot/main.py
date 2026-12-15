@@ -152,7 +152,6 @@ BOT_COMMANDS = [
     BotCommand(command="pdf", description="PDF hujjat yaratish"),
     BotCommand(command="video", description="Video nima haqidaligini bilish"),
     BotCommand(command="fayl", description="Fayl yaratish"),
-    BotCommand(command="id", description="Telegram ID raqamingizni ko'rish"),
     BotCommand(command="premium", description="Premium tariflar va imkoniyatlar"),
     BotCommand(command="terms", description="Shartlar"),
     BotCommand(command="paysupport", description="To'lov bo'yicha yordam"),
@@ -213,6 +212,10 @@ SCHEMA = [
     """CREATE TABLE IF NOT EXISTS premium (
         user_id BIGINT PRIMARY KEY,
         until_ts BIGINT NOT NULL
+    )""",
+    """CREATE TABLE IF NOT EXISTS eleven (
+        user_id BIGINT PRIMARY KEY,
+        chars INTEGER NOT NULL DEFAULT 0
     )""",
     """CREATE TABLE IF NOT EXISTS payments (
         charge_id TEXT PRIMARY KEY,
@@ -1141,12 +1144,6 @@ async def handle_image_generation(message: Message, prompt: str) -> None:
 
 
 # ---------- 7. TELEGRAM HANDLERLAR ----------
-@dp.message(Command("id"))
-async def cmd_user_id(message: Message) -> None:
-    if message.from_user:
-        await message.answer(f"Telegram ID raqamingiz: {message.from_user.id}")
-
-
 @dp.message(CommandStart())
 @dp.message(Command("help"))
 async def cmd_start(message: Message) -> None:
@@ -1389,17 +1386,6 @@ def admin_id() -> int:
     return int(value) if value.isdigit() else 0
 
 
-def free_premium_ids() -> set[int]:
-    """FREE_PREMIUM_IDS ichidagi vergul bilan ajratilgan Telegram IDlar."""
-    value = os.getenv("FREE_PREMIUM_IDS", "")
-    return {int(item) for item in re.split(r"[,;\s]+", value.strip()) if item.isdigit()}
-
-
-def has_free_premium(user_id: int) -> bool:
-    """Admin va alohida ro'yxatdagi foydalanuvchilarga cheksiz Premium."""
-    return user_id == admin_id() or user_id in free_premium_ids()
-
-
 def can_sell() -> bool:
     """Serverda doimiy baza bo'lmasa, pul olinmaydi: to'lov ma'lumoti o'chib ketadi."""
     return pg_pool is not None or not os.getenv("RENDER")
@@ -1411,7 +1397,7 @@ async def premium_until(user_id: int) -> int:
 
 
 async def is_premium(user_id: int) -> bool:
-    return has_free_premium(user_id) or await premium_until(user_id) > time.time()
+    return user_id == admin_id() or await premium_until(user_id) > time.time()
 
 
 async def add_premium(user_id: int, seconds: int) -> None:
@@ -1429,16 +1415,15 @@ async def add_premium(user_id: int, seconds: int) -> None:
 
 async def show_premium(message: Message, user_id: int) -> None:
     if await is_premium(user_id):
-        if has_free_premium(user_id):
-            label = "admin" if user_id == admin_id() else "bepul ruxsat"
-            date = f"cheksiz ({label})"
-        else:
-            until = await premium_until(user_id)
-            date = time.strftime("%d.%m.%Y", time.localtime(until))
+        until = await premium_until(user_id)
+        date = time.strftime("%d.%m.%Y", time.localtime(until)) if until else "cheksiz (admin)"
         status = f"✅ Premium faol: {date}"
+        if eleven_enabled():
+            left = "cheksiz (admin)" if user_id == admin_id() else f"{await eleven_balance(user_id)} belgi"
+            status += f"\n✨ ElevenLabs ovozi qoldig'i: {left}"
     else:
         status = "Premium hali yoqilmagan."
-    buttons = [] if has_free_premium(user_id) else [
+    buttons = [
         [InlineKeyboardButton(text=f"{name} — {stars} ⭐{note}", callback_data=f"buy:{code}")]
         for code, (name, _, stars, note) in PLANS.items()
     ]
@@ -1458,7 +1443,7 @@ async def show_premium(message: Message, user_id: int) -> None:
         "⭐ PREMIUM\n\n"
         "• 🎞 Mavzu bo'yicha ovozli video yaratish\n"
         "• 🧸 G'oyangizdan animatsion uslubdagi qisqa hikoya\n"
-        "• 🎙 Matnni 6 xil ovozda ovozlashtirish\n"
+        "• 🎙 Matnni 6 xil ovozda ovozlashtirish" + (" (+ ✨ ElevenLabs)" if eleven_enabled() else "") + "\n"
         "• 📝 Tayyor referat (PDF va Word)\n\n"
         "Qolgan hamma imkoniyatlar bepul va cheksiz.\n\n"
         f"{status}\nShartlar: /terms   To'lov bo'yicha yordam: /paysupport",
@@ -1476,10 +1461,92 @@ async def start_premium_feature(message: Message, user_id: int, feature: str) ->
             [InlineKeyboardButton(text=title, callback_data=f"voice:{code}")]
             for code, (title, _) in PREMIUM_VOICES.items()
         ]
+        if eleven_enabled():
+            rows += [
+                [InlineKeyboardButton(text=f"✨ {name} (ElevenLabs)", callback_data=f"voice:el{i}")]
+                for i, (name, _) in enumerate(eleven_voices())
+            ]
         await message.answer("🎙 Ovozni tanlang:", reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
         return
     pending_mode[user_id] = f"prem:{feature}"
     await message.answer(PREMIUM_PROMPTS[feature])
+
+
+# ---------- PREMIUM: ELEVENLABS OVOZLARI ----------
+# Kalit Render'da ELEVENLABS_API_KEY nomi bilan saqlanadi. Kalit bo'lmasa, bu qism o'chiq turadi.
+ELEVEN_MODEL = os.getenv("ELEVENLABS_MODEL", "eleven_v4_turbo").strip()  # 1000 belgi ~ $0.04
+ELEVEN_MAX_CHARS = 4000
+# Tarif sotib olinganda beriladigan belgilar soni (kun: belgi). Xarajat: 1000 belgi ~ $0.04
+ELEVEN_GRANT = {7: 1500, 30: 5000, 365: 50000}
+# Standart ovozlar ElevenLabs'ning tayyor (premade) ovozlari, bepul akkauntda ham ishlaydi.
+# O'zgartirish uchun Render'da ELEVENLABS_VOICES="Nom:voice_id,Nom2:voice_id2" yozing.
+ELEVEN_DEFAULT_VOICES = "Sarah:EXAVITQu4vr4xnSDxMaL,George:JBFqnCBsd6RMkjVDRZzb,Rachel:21m00Tcm4TlvDq8ikWAM,Adam:pNInz6obpgDQGcFmaJgB"
+
+
+def eleven_enabled() -> bool:
+    return bool(os.getenv("ELEVENLABS_API_KEY", "").strip())
+
+
+def eleven_voices() -> list[tuple[str, str]]:
+    voices = []
+    for item in (os.getenv("ELEVENLABS_VOICES") or ELEVEN_DEFAULT_VOICES).split(","):
+        name, _, voice_id = item.partition(":")
+        if re.fullmatch(r"[A-Za-z0-9]{10,40}", voice_id.strip()):
+            voices.append((name.strip()[:20] or "Ovoz", voice_id.strip()))
+    return voices[:6]
+
+
+async def eleven_balance(user_id: int) -> int:
+    rows = await sql("SELECT chars FROM eleven WHERE user_id = $1", user_id)
+    return rows[0][0] if rows else 0
+
+
+async def add_eleven(user_id: int, chars: int) -> None:
+    await sql(
+        "INSERT INTO eleven (user_id, chars) VALUES ($1, $2) "
+        "ON CONFLICT (user_id) DO UPDATE SET chars = eleven.chars + excluded.chars",
+        user_id,
+        chars,
+    )
+
+
+async def spend_eleven(user_id: int, chars: int) -> bool:
+    """Belgilarni hisobdan yechadi. Yetmasa False qaytaradi (admin uchun cheklov yo'q)."""
+    if user_id == admin_id():
+        return True
+    rows = await sql(
+        "UPDATE eleven SET chars = chars - $1 WHERE user_id = $2 AND chars >= $1 RETURNING chars",
+        chars,
+        user_id,
+    )
+    return bool(rows)
+
+
+async def eleven_speak(text: str, voice_id: str) -> bytes:
+    timeout = aiohttp.ClientTimeout(total=90)
+    async with aiohttp.ClientSession(timeout=timeout) as session:
+        async with session.post(
+            f"https://api.elevenlabs.io/v1/text-to-speech/{voice_id}",
+            params={"output_format": "mp3_44100_128"},
+            headers={"xi-api-key": os.getenv("ELEVENLABS_API_KEY", "").strip()},
+            json={"text": text, "model_id": ELEVEN_MODEL},
+        ) as response:
+            if response.status != 200:
+                raise RuntimeError(f"ElevenLabs {response.status}: {(await response.text())[:200]}")
+            return await response.read()
+
+
+async def eleven_or_none(user_id: int, text: str, voice_id: str) -> bytes | None:
+    """ElevenLabs ovozi. Kalit yo'q, belgi yetmaydi yoki xato bo'lsa None (hisob qaytariladi)."""
+    if not eleven_enabled() or not await spend_eleven(user_id, len(text)):
+        return None
+    try:
+        return await eleven_speak(text, voice_id)
+    except Exception:
+        logging.exception("ElevenLabs xatosi")
+        if user_id != admin_id():
+            await add_eleven(user_id, len(text))
+        return None
 
 
 # ---------- PREMIUM: OVOZLASHTIRISH ----------
@@ -1502,6 +1569,29 @@ async def make_voiceover(message: Message, code: str) -> None:
         await message.answer("Ovozlashtirib bo'lmadi. Matn tili ovozga mosligini tekshiring.")
         return
     await message.answer_audio(BufferedInputFile(audio, filename="ovoz.mp3"))
+
+
+async def make_eleven_voiceover(message: Message, index: int) -> None:
+    voices = eleven_voices()
+    user_id = message.from_user.id
+    if not eleven_enabled() or index >= len(voices):
+        await message.answer("Bu ovoz hozir mavjud emas. /ovozlashtir orqali boshqasini tanlang.")
+        return
+    text = message.text[:ELEVEN_MAX_CHARS]
+    if user_id != admin_id() and await eleven_balance(user_id) < len(text):
+        await message.answer(
+            f"✨ Belgilar yetmaydi: matn {len(text)} belgi, qoldiq {await eleven_balance(user_id)}.\n"
+            "Qisqaroq matn yuboring yoki oddiy premium ovozlardan birini tanlang (/ovozlashtir)."
+        )
+        return
+    await message.answer("🎙 Ovozlashtirilyapti...")
+    audio = await eleven_or_none(user_id, text, voices[index][1])
+    if not audio:
+        await message.answer("ElevenLabs ovozi hozir ishlamadi, belgilaringiz qaytarildi. Keyinroq urinib ko'ring.")
+        return
+    await message.answer_audio(BufferedInputFile(audio, filename="ovoz.mp3"))
+    left = "cheksiz" if user_id == admin_id() else await eleven_balance(user_id)
+    await message.answer(f"✨ Qoldiq: {left} belgi")
 
 
 # ---------- PREMIUM: VIDEO YARATISH ----------
@@ -2189,20 +2279,27 @@ def render_scene(scene: dict, sound: Path, seconds: float, output: Path) -> None
             process.kill()
 
 
-async def scene_voice(scene: dict) -> bytes:
+async def scene_voice(scene: dict, user_id: int = 0) -> bytes:
     language = guess_language(scene["text"])
     gender, pitch, rate = VOICE_STYLE.get(scene["speaker"], ("f", "+0Hz", "-5%"))
+    voices = eleven_voices()
+    if user_id and voices:
+        # ElevenLabs: birinchi ovoz ayol, ikkinchisi erkak ovozi sifatida ishlatiladi
+        voice_id = voices[0][1] if gender == "f" or len(voices) < 2 else voices[1][1]
+        audio = await eleven_or_none(user_id, scene["text"], voice_id)
+        if audio:
+            return audio
     voice = SPEAKERS[language][gender]
     return await asyncio.wait_for(speak(scene["text"], voice, pitch=pitch, rate=rate), 60)
 
 
-async def build_cartoon(scenes: list[dict]) -> bytes:
+async def build_cartoon(scenes: list[dict], user_id: int = 0) -> bytes:
     with tempfile.TemporaryDirectory() as folder:
         work = Path(folder)
         parts, length = [], 0.0
         for index, scene in enumerate(scenes):
             sound, wav, part = (work / f"{index}.{ext}" for ext in ("mp3", "wav", "mp4"))
-            sound.write_bytes(await scene_voice(scene))
+            sound.write_bytes(await scene_voice(scene, user_id))
             await run_ffmpeg("-i", str(sound), "-af", "adelay=400:all=1", "-ar", "44100", "-ac", "2", str(wav))
             with wave.open(str(wav)) as audio:
                 seconds = audio.getnframes() / audio.getframerate()
@@ -2234,7 +2331,7 @@ async def make_cartoon(message: Message, idea: str) -> None:
             if not scenes:
                 await message.answer("Ssenariy tuzib bo'lmadi, qayta urinib ko'ring.")
                 return
-            video = await build_cartoon(scenes)
+            video = await build_cartoon(scenes, message.from_user.id)
             await message.answer_video(
                 BufferedInputFile(video, filename="multfilm.mp4"), caption=idea[:900],
                 width=OUT_W, height=OUT_H,
@@ -2279,6 +2376,8 @@ async def handle_premium_text(message: Message, mode: str) -> None:
         await make_cartoon(message, message.text)
     elif feature == "referat":
         await make_referat(message, message.text)
+    elif feature == "ovoz" and extra and extra[0].startswith("el") and extra[0][2:].isdigit():
+        await make_eleven_voiceover(message, int(extra[0][2:]))
     elif feature == "ovoz" and extra and extra[0] in PREMIUM_VOICES:
         await make_voiceover(message, extra[0])
 
@@ -2323,12 +2422,22 @@ async def choose_premium_feature(callback: CallbackQuery) -> None:
 async def choose_voice(callback: CallbackQuery) -> None:
     await callback.answer()
     code = callback.data.split(":")[1]
-    if code not in PREMIUM_VOICES:
+    is_eleven = code.startswith("el") and code[2:].isdigit() and eleven_enabled()
+    if is_eleven and int(code[2:]) >= len(eleven_voices()):
+        return
+    if not is_eleven and code not in PREMIUM_VOICES:
         return
     if not await is_premium(callback.from_user.id):
         await show_premium(callback.message, callback.from_user.id)
         return
     pending_mode[callback.from_user.id] = f"prem:ovoz:{code}"
+    if is_eleven:
+        left = "cheksiz" if callback.from_user.id == admin_id() else await eleven_balance(callback.from_user.id)
+        await callback.message.answer(
+            f"✨ {eleven_voices()[int(code[2:])][0]} tanlandi. Qoldiq: {left} belgi.\n"
+            f"Matnni yuboring ({ELEVEN_MAX_CHARS} belgigacha)."
+        )
+        return
     await callback.message.answer(f"{PREMIUM_VOICES[code][0]} tanlandi. Matnni yuboring (4000 belgigacha).")
 
 
@@ -2337,9 +2446,6 @@ async def buy_plan(callback: CallbackQuery) -> None:
     code = callback.data.split(":")[1]
     if code not in PLANS:
         await callback.answer()
-        return
-    if has_free_premium(callback.from_user.id):
-        await callback.answer("Sizga Premium bepul berilgan.", show_alert=True)
         return
     if not can_sell():
         await callback.answer("To'lov hozircha yopiq: baza ulanmagan.", show_alert=True)
@@ -2387,6 +2493,7 @@ async def payment_done(message: Message) -> None:
     )
     if new:
         await add_premium(user_id, days * 86400)
+        await add_eleven(user_id, ELEVEN_GRANT.get(days, 0))
     await message.answer("🎉 Rahmat! Premium yoqildi.")
     await show_premium(message, user_id)
     if admin_id():
@@ -2441,6 +2548,11 @@ async def cmd_refund(message: Message) -> None:
         await message.answer(f"Qaytarib bo'lmadi: {error}")
         return
     await sql("UPDATE premium SET until_ts = until_ts - $1 WHERE user_id = $2", days * 86400, user_id)
+    await sql(
+        "UPDATE eleven SET chars = CASE WHEN chars > $1 THEN chars - $1 ELSE 0 END WHERE user_id = $2",
+        ELEVEN_GRANT.get(days, 0),
+        user_id,
+    )
     await message.answer("✅ Yulduzlar qaytarildi, premium muddati kamaytirildi.")
 
 
