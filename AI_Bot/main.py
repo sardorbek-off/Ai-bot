@@ -174,6 +174,7 @@ BTN_SLIDES = "📊 Slayd"
 BTN_PDF = "📕 PDF"
 BTN_VIDEO = "🎬 Video"
 BTN_PREMIUM = "⭐ Premium"
+BTN_AI = "🤖 AI tanlash"
 MAIN_KEYBOARD = ReplyKeyboardMarkup(
     keyboard=[
         [KeyboardButton(text=BTN_SLIDES), KeyboardButton(text=BTN_PDF)],
@@ -182,6 +183,7 @@ MAIN_KEYBOARD = ReplyKeyboardMarkup(
         [KeyboardButton(text=BTN_TRANSLATE), KeyboardButton(text=BTN_VOICE)],
         [KeyboardButton(text=BTN_VIDEO), KeyboardButton(text=BTN_PREMIUM)],
         [KeyboardButton(text=BTN_FILE), KeyboardButton(text=BTN_RESET)],
+        [KeyboardButton(text=BTN_AI)],
     ],
     resize_keyboard=True,
 )
@@ -212,6 +214,10 @@ SCHEMA = [
     """CREATE TABLE IF NOT EXISTS premium (
         user_id BIGINT PRIMARY KEY,
         until_ts BIGINT NOT NULL
+    )""",
+    """CREATE TABLE IF NOT EXISTS ai_prefs (
+        user_id BIGINT PRIMARY KEY,
+        ai TEXT NOT NULL DEFAULT 'gemini'
     )""",
     """CREATE TABLE IF NOT EXISTS eleven (
         user_id BIGINT PRIMARY KEY,
@@ -720,6 +726,27 @@ async def ask_ai(
         return "AI mijozi ishga tushmagan."
 
     user_history = await load_history(user_id) if save_history else []
+    chosen = await get_user_ai(user_id) if (save_history and isinstance(user_content, str)) else "gemini"
+    if chosen != "gemini":
+        try:
+            answer = await ask_other_ai(
+                chosen, user_history + [{"role": "user", "content": user_content}]
+            )
+            if answer:
+                history[user_id] = (
+                    user_history
+                    + [
+                        {"role": "user", "content": user_content},
+                        {"role": "assistant", "content": answer},
+                    ]
+                )[-MAX_HISTORY_MESSAGES:]
+                try:
+                    await save_history_to_db(user_id)
+                except Exception:
+                    logging.exception("Tarixni saqlashda xato")
+                return answer
+        except Exception:
+            logging.exception("%s ishlamadi, Gemini'ga o'tildi", chosen)
     full_messages = (
         [{"role": "system", "content": SYSTEM_PROMPT}]
         + user_history
@@ -1167,7 +1194,8 @@ async def cmd_start(message: Message) -> None:
         "/pdf — PDF hujjat yaratish\n"
         "/fayl — kod, Word, Excel va boshqa fayllar\n"
         "/reyting — eng zo'r o'yinchilar\n"
-        "/premium — video, animatsion hikoya, ovozlashtirish, referat\n"
+        "/premium — video, hikoya, ovozlashtirish, referat, tadqiq, test, til ustozi, CV, biznes-reja\n"
+        "/ai — AI tanlash (Claude, ChatGPT, Gemini, Grok...)\n"
         "/video — video nima haqidaligini bilish\n"
         "/ovoz — ovozli javobni yoqish/o'chirish\n"
         "/status — Gemini modellari holati",
@@ -1202,11 +1230,154 @@ async def open_game(callback: CallbackQuery) -> None:
     await callback.answer(url=url)
 
 
+# ---------- BIR NECHTA AI: FOYDALANUVCHI O'ZI TANLAYDI ----------
+# Kalitlar faqat Render Environment'da turadi. Kalit yo'q AI tugmada ko'rinmaydi.
+# Gemini hammaga bepul; qolganlari pullik API bo'lgani uchun Premium uchun.
+AI_PROVIDERS = {
+    "claude": {"title": "🟠 Claude", "key": "ANTHROPIC_API_KEY"},
+    "gpt": {"title": "🟢 ChatGPT", "key": "OPENAI_API_KEY"},
+    "gemini": {"title": "✨ Gemini", "key": None},
+    "grok": {"title": "⚫ Grok", "key": "XAI_API_KEY"},
+    "deepseek": {"title": "🔵 DeepSeek", "key": "DEEPSEEK_API_KEY"},
+    "mistral": {"title": "🟣 Mistral", "key": "MISTRAL_API_KEY"},
+}
+# OpenAI formatidagi (chat/completions) AI lar manzili
+AI_URLS = {
+    "gpt": "https://api.openai.com/v1/chat/completions",
+    "grok": "https://api.x.ai/v1/chat/completions",
+    "deepseek": "https://api.deepseek.com/chat/completions",
+    "mistral": "https://api.mistral.ai/v1/chat/completions",
+}
+AI_MODELS = {
+    "claude": os.getenv("ANTHROPIC_MODEL", "claude-sonnet-5-5").strip(),
+    "gpt": os.getenv("OPENAI_MODEL", "gpt-5-mini").strip(),
+    "grok": os.getenv("XAI_MODEL", "grok-4").strip(),
+    "deepseek": os.getenv("DEEPSEEK_MODEL", "deepseek-chat").strip(),
+    "mistral": os.getenv("MISTRAL_MODEL", "mistral-large-latest").strip(),
+}
+AI_MAX_TOKENS = 2000
+user_ai: dict[int, str] = {}
+
+
+def ai_available() -> list[str]:
+    return [
+        code
+        for code, info in AI_PROVIDERS.items()
+        if info["key"] is None or os.getenv(info["key"], "").strip()
+    ]
+
+
+async def get_user_ai(user_id: int) -> str:
+    if user_id not in user_ai:
+        rows = await sql("SELECT ai FROM ai_prefs WHERE user_id = $1", user_id)
+        user_ai[user_id] = rows[0][0] if rows else "gemini"
+    code = user_ai[user_id]
+    return code if code in ai_available() else "gemini"
+
+
+async def set_user_ai(user_id: int, code: str) -> None:
+    user_ai[user_id] = code
+    await sql(
+        "INSERT INTO ai_prefs (user_id, ai) VALUES ($1, $2) "
+        "ON CONFLICT (user_id) DO UPDATE SET ai = excluded.ai",
+        user_id,
+        code,
+    )
+
+
+async def ask_other_ai(code: str, messages: list[dict]) -> str:
+    """Claude, ChatGPT, Grok, DeepSeek, Mistral ga so'rov. messages: [{role, content(str)}], system alohida."""
+    key = os.getenv(AI_PROVIDERS[code]["key"], "").strip()
+    model = AI_MODELS[code]
+    system = SYSTEM_PROMPT
+    chat = [m for m in messages if m["role"] != "system"]
+    timeout = aiohttp.ClientTimeout(total=90)
+    async with aiohttp.ClientSession(timeout=timeout) as session:
+        if code == "claude":
+            async with session.post(
+                "https://api.anthropic.com/v1/messages",
+                headers={
+                    "x-api-key": key,
+                    "anthropic-version": "2023-06-01",
+                    "content-type": "application/json",
+                },
+                json={
+                    "model": model,
+                    "max_tokens": AI_MAX_TOKENS,
+                    "system": system,
+                    "messages": chat,
+                },
+            ) as resp:
+                data = await resp.json()
+                if resp.status != 200:
+                    raise RuntimeError(f"{code} {resp.status}: {str(data)[:200]}")
+                return "".join(
+                    b.get("text", "") for b in data.get("content", []) if b.get("type") == "text"
+                ).strip()
+        url = AI_URLS[code]
+        async with session.post(
+            url,
+            headers={"Authorization": f"Bearer {key}"},
+            json={"model": model, "messages": [{"role": "system", "content": system}] + chat},
+        ) as resp:
+            data = await resp.json()
+            if resp.status != 200:
+                raise RuntimeError(f"{code} {resp.status}: {str(data)[:200]}")
+            return (data["choices"][0]["message"]["content"] or "").strip()
+
+
+async def ai_menu_markup(user_id: int) -> InlineKeyboardMarkup:
+    current = await get_user_ai(user_id)
+    rows = []
+    for code in ai_available():
+        mark = "✅ " if code == current else ""
+        lock = " ⭐" if code != "gemini" else ""
+        rows.append([InlineKeyboardButton(text=f"{mark}{AI_PROVIDERS[code]['title']}{lock}", callback_data=f"ai:{code}")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+async def show_ai_menu(message: Message, user_id: int) -> None:
+    await message.answer(
+        "🤖 Qaysi AI bilan suhbatlashasiz?\n\n"
+        "✨ Gemini — hammaga bepul\n"
+        "⭐ belgili AI lar — Premium uchun\n\n"
+        "Tanlangan AI oddiy matnli suhbatda javob beradi. Rasm, fayl, video va qidiruvni Gemini bajaradi.",
+        reply_markup=await ai_menu_markup(user_id),
+    )
+
+
+@dp.message(Command("ai"))
+async def cmd_ai(message: Message) -> None:
+    if message.from_user:
+        await show_ai_menu(message, message.from_user.id)
+
+
+@dp.message(F.text == BTN_AI)
+async def btn_ai(message: Message) -> None:
+    await cmd_ai(message)
+
+
+@dp.callback_query(F.data.startswith("ai:"))
+async def choose_ai(callback: CallbackQuery) -> None:
+    code = callback.data.split(":", 1)[1]
+    user_id = callback.from_user.id
+    await callback.answer()
+    if code not in ai_available():
+        return
+    if code != "gemini" and not await is_premium(user_id):
+        await callback.message.answer("⭐ Bu AI Premium uchun. Gemini bepul ishlayveradi.")
+        await show_premium(callback.message, user_id)
+        return
+    await set_user_ai(user_id, code)
+    await callback.message.answer(f"{AI_PROVIDERS[code]['title']} tanlandi. Endi savolingizni yozing.")
+
+
 @dp.message(Command("reset"))
 async def cmd_reset(message: Message) -> None:
     if message.from_user:
         history[message.from_user.id] = []
         pending_mode.pop(message.from_user.id, None)
+        tutor_mode.pop(message.from_user.id, None)
         await save_history_to_db(message.from_user.id)
     await message.answer("Suhbat xotirasi tozalandi.")
 
@@ -1378,6 +1549,10 @@ PREMIUM_PROMPTS = {
     "video": "🎞 Qaysi mavzuda video tayyorlay? Yozib yuboring.",
     "referat": "📝 Referat mavzusini yozib yuboring.",
     "multfilm": "🧸 Hikoya g'oyasini yozing. Masalan: bola metroda buvisiga joy beradi",
+    "tadqiq": "🔬 Qaysi mavzuda chuqur tadqiq qilay? Yozib yuboring. Internetdan yangi ma'lumot topib, PDF va Word hisobot tayyorlayman.",
+    "test": "🧠 Qaysi mavzuda test tuzay? Masalan: Ingliz tili Past Simple, yoki Amir Temur tarixi.",
+    "cv": "📄 O'zingiz haqingizda yozing: ism, yosh, ta'lim, tajriba, ko'nikmalar, tillar, aloqa. Rezyume (PDF va Word) tuzib beraman.",
+    "biznes": "💼 Biznes g'oyangizni yozing. Masalan: Toshkentda uyga ovqat yetkazadigan sog'lom ovqat xizmati.",
 }
 
 
@@ -1439,12 +1614,31 @@ async def show_premium(message: Message, user_id: int) -> None:
             InlineKeyboardButton(text="📝 Referat", callback_data="prem:referat"),
         ]
     )
+    buttons.append(
+        [
+            InlineKeyboardButton(text="🔬 Chuqur tadqiq", callback_data="prem:tadqiq"),
+            InlineKeyboardButton(text="🧠 Test tuzish", callback_data="prem:test"),
+        ]
+    )
+    buttons.append(
+        [
+            InlineKeyboardButton(text="🗣 Til ustozi", callback_data="prem:ustoz"),
+            InlineKeyboardButton(text="📄 CV / Rezyume", callback_data="prem:cv"),
+        ]
+    )
+    buttons.append([InlineKeyboardButton(text="💼 Biznes-reja", callback_data="prem:biznes")])
     await message.answer(
         "⭐ PREMIUM\n\n"
         "• 🎞 Mavzu bo'yicha ovozli video yaratish\n"
         "• 🧸 G'oyangizdan animatsion uslubdagi qisqa hikoya\n"
         "• 🎙 Matnni 6 xil ovozda ovozlashtirish" + (" (+ ✨ ElevenLabs)" if eleven_enabled() else "") + "\n"
-        "• 📝 Tayyor referat (PDF va Word)\n\n"
+        "• 📝 Tayyor referat (PDF va Word)\n"
+        "• 🔬 Chuqur tadqiq: internetdan yangi ma'lumot bilan hisobot (PDF, Word)\n"
+        "• 🧠 Istalgan mavzuda 10 ta savollik test (Telegram viktorina)\n"
+        "• 🗣 Til ustozi: xatolaringizni tuzatib, suhbatlashadi (EN, RU, DE, TR)\n"
+        "• 📄 CV / Rezyume (PDF va Word)\n"
+        "• 💼 Biznes-reja (PDF va Word)\n"
+        "• 🤖 Claude, ChatGPT, Grok va boshqa AI lar bilan suhbat\n\n"
         "Qolgan hamma imkoniyatlar bepul va cheksiz.\n\n"
         f"{status}\nShartlar: /terms   To'lov bo'yicha yordam: /paysupport",
         reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons),
@@ -1467,6 +1661,10 @@ async def start_premium_feature(message: Message, user_id: int, feature: str) ->
                 for i, (name, _) in enumerate(eleven_voices())
             ]
         await message.answer("🎙 Ovozni tanlang:", reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
+        return
+    if feature == "ustoz":
+        rows = [[InlineKeyboardButton(text=title, callback_data=f"tutor:{code}")] for code, (title, _) in TUTOR_LANGS.items()]
+        await message.answer("🗣 Qaysi til ustozi kerak?", reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
         return
     pending_mode[user_id] = f"prem:{feature}"
     await message.answer(PREMIUM_PROMPTS[feature])
@@ -2376,6 +2574,14 @@ async def handle_premium_text(message: Message, mode: str) -> None:
         await make_cartoon(message, message.text)
     elif feature == "referat":
         await make_referat(message, message.text)
+    elif feature == "tadqiq":
+        await make_document(message, RESEARCH_PROMPT + message.text, "tadqiq", "🔬 Tadqiq qilinmoqda, 1-2 daqiqa kuting...", research=True)
+    elif feature == "test":
+        await make_quiz(message, message.text)
+    elif feature == "cv":
+        await make_document(message, CV_PROMPT + message.text, "cv", "📄 Rezyume tayyorlanmoqda...")
+    elif feature == "biznes":
+        await make_document(message, BIZNES_PROMPT + message.text, "biznes_reja", "💼 Biznes-reja yozilyapti...")
     elif feature == "ovoz" and extra and extra[0].startswith("el") and extra[0][2:].isdigit():
         await make_eleven_voiceover(message, int(extra[0][2:]))
     elif feature == "ovoz" and extra and extra[0] in PREMIUM_VOICES:
@@ -2383,6 +2589,167 @@ async def handle_premium_text(message: Message, mode: str) -> None:
 
 
 # ---------- PREMIUM: HANDLERLAR ----------
+# ---------- PREMIUM: YANGI BO'LIMLAR (tadqiq, test, til ustozi, CV, biznes-reja) ----------
+RESEARCH_PROMPT = """Quyidagi mavzu bo'yicha chuqur tadqiq hisoboti yoz (taxminan 1000-1500 so'z), foydalanuvchi tilida.
+Avval Google qidiruv orqali eng yangi ma'lumotlarni top va ularga tayan. Raqam va faktlarni o'ylab topma.
+Tuzilishi: "# Sarlavha", "## Qisqacha xulosa", 3-5 ta asosiy bo'lim ("## ..."), "## Xulosa va tavsiyalar", "## Manbalar".
+Ro'yxatlar "- " bilan boshlansin, jadval ishlatma. Manbalar bo'limiga topilgan manba nomi va saytini yoz.
+
+Mavzu: """
+CV_PROMPT = """Quyidagi ma'lumotlardan professional rezyume (CV) tuz, foydalanuvchi tilida.
+Faqat berilgan ma'lumotlardan foydalan. Yetishmagan narsani o'ylab topma, uning o'rniga "[to'ldiring]" deb yoz.
+Tuzilishi: "# Ism Familiya", aloqa ma'lumotlari, "## Maqsad", "## Tajriba", "## Ta'lim", "## Ko'nikmalar", "## Tillar".
+Ro'yxatlar "- " bilan boshlansin, jadval ishlatma.
+
+Ma'lumotlar: """
+BIZNES_PROMPT = """Quyidagi g'oya uchun biznes-reja yoz (taxminan 1200 so'z), foydalanuvchi tilida.
+Tuzilishi: "# Loyiha nomi", "## G'oya", "## Bozor va mijozlar", "## Raqobatchilar", "## Mahsulot/xizmat", "## Marketing",
+"## Xarajatlar va daromad (taxminiy)", "## Xavflar", "## Birinchi 30 kunlik reja".
+Raqamlarni "taxminan" deb belgila va o'ylab topilgan statistika keltirma. Ro'yxatlar "- " bilan boshlansin, jadval ishlatma.
+
+G'oya: """
+QUIZ_PROMPT = """Quyidagi mavzu bo'yicha 10 ta test savoli tuz, foydalanuvchi tilida. Har savolda 4 ta variant, bittasi to'g'ri.
+FAQAT JSON qaytar, boshqa matn yozma:
+[{"q":"savol (200 belgigacha)","o":["variant1","variant2","variant3","variant4"],"a":0,"e":"to'g'ri javob izohi (150 belgigacha)"}]
+"a" — to'g'ri variantning 0 dan boshlanadigan raqami. Variantlar 90 belgidan oshmasin. Faqat aniq, tekshirilgan faktlar.
+
+Mavzu: """
+TUTOR_LANGS = {
+    "en": ("🇬🇧 Inglizcha", "English"),
+    "ru": ("🇷🇺 Ruscha", "Russian"),
+    "de": ("🇩🇪 Nemischa", "German"),
+    "tr": ("🇹🇷 Turkcha", "Turkish"),
+}
+tutor_mode: dict[int, str] = {}
+tutor_history: dict[int, list[str]] = {}
+
+
+async def make_document(message: Message, prompt: str, base: str, wait: str, research: bool = False) -> None:
+    await message.answer(wait)
+    try:
+        if research:
+            text = await ask_gemini_native([{"text": prompt}], use_search=True, timeout_seconds=120)
+        else:
+            text = await ask_ai(message.from_user.id, prompt, save_history=False)
+        if "## " not in text:
+            await send_long_message(message, text)
+            return
+        for ext in ("pdf", "docx"):
+            data = build_file(f"{base}.{ext}", text)
+            await message.answer_document(BufferedInputFile(data, filename=f"{base}.{ext}"))
+    except Exception:
+        logging.exception("%s xatosi", base)
+        await message.answer("Tayyorlab bo'lmadi. Qayta urinib ko'ring.")
+
+
+def parse_quiz(raw: str) -> list[dict]:
+    raw = raw.strip()
+    if raw.startswith("```"):
+        raw = raw.strip("`")
+        raw = raw[raw.find("["):] if "[" in raw else raw
+    start, end = raw.find("["), raw.rfind("]")
+    items = json.loads(raw[start : end + 1])
+    result = []
+    for item in items:
+        options = [str(o)[:100] for o in item["o"]][:10]
+        answer = int(item["a"])
+        if len(options) >= 2 and 0 <= answer < len(options):
+            result.append(
+                {
+                    "q": str(item["q"])[:300],
+                    "o": options,
+                    "a": answer,
+                    "e": str(item.get("e", ""))[:200],
+                }
+            )
+    return result
+
+
+async def make_quiz(message: Message, topic: str) -> None:
+    await message.answer("🧠 Test tayyorlanmoqda...")
+    try:
+        raw = await ask_ai(message.from_user.id, QUIZ_PROMPT + topic, save_history=False)
+        questions = parse_quiz(raw)
+    except Exception:
+        logging.exception("Test xatosi")
+        questions = []
+    if not questions:
+        await message.answer("Test tuzib bo'lmadi. Mavzuni boshqacharoq yozib ko'ring.")
+        return
+    for item in questions:
+        await message.answer_poll(
+            question=item["q"],
+            options=item["o"],
+            type="quiz",
+            correct_option_id=item["a"],
+            explanation=item["e"] or None,
+            is_anonymous=False,
+        )
+    await message.answer(f"✅ {len(questions)} ta savol tayyor. Omad!")
+
+
+async def tutor_reply(message: Message, text: str) -> None:
+    user_id = message.from_user.id
+    language = TUTOR_LANGS[tutor_mode[user_id]][1]
+    past = tutor_history.setdefault(user_id, [])
+    prompt = (
+        f"Sen {language} tili ustozisan. O'quvchi o'zbek tilida so'zlashadi.\n"
+        f"Qoidalar: 1) O'quvchining oxirgi xabarida xato bo'lsa, avval '✏️' belgisi bilan to'g'ri variantni va qisqa izohni o'zbekcha yoz. "
+        f"2) Keyin {language} tilida oddiy, qisqa javob ber va suhbatni davom ettiradigan savol so'ra. "
+        "3) Murakkab so'zlarni o'zbekcha tarjimasi bilan qavsda yoz.\n\n"
+        "Oldingi suhbat:\n" + "\n".join(past[-8:]) + f"\n\nO'quvchi: {text}"
+    )
+    await message.bot.send_chat_action(message.chat.id, "typing")
+    answer = await ask_ai(user_id, prompt, save_history=False)
+    past += [f"O'quvchi: {text}", f"Ustoz: {answer[:600]}"]
+    del past[:-10]
+    await send_long_message(message, answer)
+
+
+@dp.message(Command("tadqiq"))
+async def cmd_research(message: Message) -> None:
+    await start_premium_feature(message, message.from_user.id, "tadqiq")
+
+
+@dp.message(Command("test"))
+async def cmd_quiz(message: Message) -> None:
+    await start_premium_feature(message, message.from_user.id, "test")
+
+
+@dp.message(Command("ustoz"))
+async def cmd_tutor(message: Message) -> None:
+    await start_premium_feature(message, message.from_user.id, "ustoz")
+
+
+@dp.message(Command("cv"))
+async def cmd_cv(message: Message) -> None:
+    await start_premium_feature(message, message.from_user.id, "cv")
+
+
+@dp.message(Command("biznes"))
+async def cmd_business(message: Message) -> None:
+    await start_premium_feature(message, message.from_user.id, "biznes")
+
+
+@dp.callback_query(F.data.startswith("tutor:"))
+async def choose_tutor(callback: CallbackQuery) -> None:
+    await callback.answer()
+    code = callback.data.split(":", 1)[1]
+    user_id = callback.from_user.id
+    if code not in TUTOR_LANGS:
+        return
+    if not await is_premium(user_id):
+        await show_premium(callback.message, user_id)
+        return
+    tutor_mode[user_id] = code
+    tutor_history[user_id] = []
+    await callback.message.answer(
+        f"🗣 {TUTOR_LANGS[code][0]} ustozi yoqildi. Menga shu tilda yozing, xatolaringizni tuzataman.\n"
+        "Tugatish uchun /reset yoki 🗑 Tozalash tugmasini bosing."
+    )
+    await tutor_reply(callback.message.model_copy(update={"from_user": callback.from_user}), "Salom! Suhbatni boshlaylik.")
+
+
 @dp.message(Command("premium"))
 @dp.message(F.text == BTN_PREMIUM)
 async def cmd_premium(message: Message) -> None:
@@ -2414,7 +2781,7 @@ async def cmd_referat(message: Message) -> None:
 async def choose_premium_feature(callback: CallbackQuery) -> None:
     await callback.answer()
     feature = callback.data.split(":")[1]
-    if feature in ("video", "ovoz", "referat", "multfilm"):
+    if feature in ("video", "ovoz", "referat", "multfilm", "tadqiq", "test", "ustoz", "cv", "biznes"):
         await start_premium_feature(callback.message, callback.from_user.id, feature)
 
 
@@ -2454,7 +2821,7 @@ async def buy_plan(callback: CallbackQuery) -> None:
     name, days, stars, _ = PLANS[code]
     await callback.message.answer_invoice(
         title=f"Premium: {name}",
-        description=f"{days} kunlik premium: video, animatsion hikoya, ovozlashtirish, referat.",
+        description=f"{days} kunlik premium: video, hikoya, ovozlashtirish, referat, tadqiq, test, til ustozi, CV, biznes-reja.",
         payload=f"premium:{code}",
         currency="XTR",
         prices=[LabeledPrice(label=name, amount=stars)],
@@ -2715,6 +3082,11 @@ async def handle_text(message: Message) -> None:
         return
 
     mode = pending_mode.pop(message.from_user.id, None)
+    if mode is None and message.from_user.id in tutor_mode and not message.text.startswith("/"):
+        if await is_premium(message.from_user.id):
+            await tutor_reply(message, message.text)
+            return
+        tutor_mode.pop(message.from_user.id, None)
     if mode == "img":
         await handle_image_generation(message, message.text)
         return
