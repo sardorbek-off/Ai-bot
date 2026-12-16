@@ -175,6 +175,7 @@ BTN_PDF = "📕 PDF"
 BTN_VIDEO = "🎬 Video"
 BTN_PREMIUM = "⭐ Premium"
 BTN_AI = "🤖 AI tanlash"
+BTN_IMGAI = "🖼 Rasm AI"
 MAIN_KEYBOARD = ReplyKeyboardMarkup(
     keyboard=[
         [KeyboardButton(text=BTN_SLIDES), KeyboardButton(text=BTN_PDF)],
@@ -183,7 +184,7 @@ MAIN_KEYBOARD = ReplyKeyboardMarkup(
         [KeyboardButton(text=BTN_TRANSLATE), KeyboardButton(text=BTN_VOICE)],
         [KeyboardButton(text=BTN_VIDEO), KeyboardButton(text=BTN_PREMIUM)],
         [KeyboardButton(text=BTN_FILE), KeyboardButton(text=BTN_RESET)],
-        [KeyboardButton(text=BTN_AI)],
+        [KeyboardButton(text=BTN_AI), KeyboardButton(text=BTN_IMGAI)],
     ],
     resize_keyboard=True,
 )
@@ -218,6 +219,10 @@ SCHEMA = [
     """CREATE TABLE IF NOT EXISTS ai_prefs (
         user_id BIGINT PRIMARY KEY,
         ai TEXT NOT NULL DEFAULT 'gemini'
+    )""",
+    """CREATE TABLE IF NOT EXISTS img_prefs (
+        user_id BIGINT PRIMARY KEY,
+        engine TEXT NOT NULL DEFAULT 'auto'
     )""",
     """CREATE TABLE IF NOT EXISTS eleven (
         user_id BIGINT PRIMARY KEY,
@@ -714,7 +719,7 @@ async def download_telegram_bytes(message: Message, file_obj) -> bytes:
 
 
 # ---------- 4. AI: MATN VA RASM TAHLILI (OPENAI-COMPATIBLE) ----------
-async def ask_ai(
+async def ask_gemini_chat(
     user_id: int,
     user_content: str | list[dict],
     history_label: str | None = None,
@@ -726,27 +731,6 @@ async def ask_ai(
         return "AI mijozi ishga tushmagan."
 
     user_history = await load_history(user_id) if save_history else []
-    chosen = await get_user_ai(user_id) if (save_history and isinstance(user_content, str)) else "gemini"
-    if chosen != "gemini":
-        try:
-            answer = await ask_other_ai(
-                chosen, user_history + [{"role": "user", "content": user_content}]
-            )
-            if answer:
-                history[user_id] = (
-                    user_history
-                    + [
-                        {"role": "user", "content": user_content},
-                        {"role": "assistant", "content": answer},
-                    ]
-                )[-MAX_HISTORY_MESSAGES:]
-                try:
-                    await save_history_to_db(user_id)
-                except Exception:
-                    logging.exception("Tarixni saqlashda xato")
-                return answer
-        except Exception:
-            logging.exception("%s ishlamadi, Gemini'ga o'tildi", chosen)
     full_messages = (
         [{"role": "system", "content": SYSTEM_PROMPT}]
         + user_history
@@ -1123,23 +1107,26 @@ async def try_pollinations_new(prompt: str) -> tuple[bytes | None, str]:
     return None, "Pollinations xato qaytardi"
 
 
-async def generate_ai_image(user_prompt: str, enhance: bool = True) -> tuple[bytes | None, str, str]:
-    """Zamonaviy fotorealistik modellar zanjiri (eski versiyalar mutlaqo ishlatilmaydi)."""
+async def generate_ai_image(user_prompt: str, enhance: bool = True, engine: str = "auto") -> tuple[bytes | None, str, str]:
+    """Rasm yaratish. Tanlangan dvigatel birinchi sinaladi, bo'lmasa qolganlari (zaxira)."""
     english_prompt = await enhance_image_prompt(user_prompt) if enhance else user_prompt
-
-    img_bytes, info = await try_gemini_image(english_prompt)
-    if img_bytes:
-        return img_bytes, info, ""
-
-    cf_bytes, cf_info = await try_cloudflare_image(english_prompt)
-    if cf_bytes:
-        return cf_bytes, cf_info, ""
-
-    pol_bytes, pol_info = await try_pollinations_new(english_prompt)
-    if pol_bytes:
-        return pol_bytes, pol_info, ""
-
-    return None, "", info
+    runners = {
+        "gemini": try_gemini_image,
+        "cloudflare": try_cloudflare_image,
+        "pollinations": try_pollinations_new,
+    }
+    order = list(runners)
+    if engine in runners:
+        order.remove(engine)
+        order.insert(0, engine)
+    reason = ""
+    for name in order:
+        img_bytes, info = await runners[name](english_prompt)
+        if img_bytes:
+            return img_bytes, info, ""
+        if not reason:
+            reason = info
+    return None, "", reason
 
 
 async def handle_image_generation(message: Message, prompt: str) -> None:
@@ -1150,18 +1137,27 @@ async def handle_image_generation(message: Message, prompt: str) -> None:
         )
         return
 
+    user_id = message.from_user.id
+    limit = await img_daily_limit(user_id)
+    if img_used_today(user_id) >= limit:
+        await message.answer(
+            f"📏 Bugungi rasm limiti tugadi ({limit} ta). Ertaga yangilanadi.\n"
+            + ("" if await is_premium(user_id) else f"⭐ Premium bilan kuniga {PREMIUM_IMG_DAILY} ta rasm chizasiz: /premium")
+        )
+        return
     status_msg = await message.answer("🎨 Sifatli rasm yaratilmoqda, biroz kuting...")
     await message.bot.send_chat_action(message.chat.id, "upload_photo")
     try:
-        img_bytes, engine, gemini_reason = await generate_ai_image(prompt)
+        img_bytes, engine, gemini_reason = await generate_ai_image(prompt, engine=await get_user_img(user_id))
         if not img_bytes:
             await message.answer(
                 "Kechirasiz rasm yaratish uchun limitingiz tugadi\n"
                 f"Sabab (Gemini): {gemini_reason}\n\n"
             )
             return
+        img_usage[(user_id, today_key())] = img_used_today(user_id) + 1
         photo = BufferedInputFile(img_bytes, filename="ai_image.png")
-        caption = f"✨ {prompt[:900]}\n🤖 {engine}"
+        caption = f"✨ {prompt[:900]}\n🤖 {engine}\n📏 Bugun qoldi: {max(0, limit - img_used_today(user_id))} / {limit} rasm"
         await message.answer_photo(photo=photo, caption=caption)
     finally:
         try:
@@ -1195,7 +1191,8 @@ async def cmd_start(message: Message) -> None:
         "/fayl — kod, Word, Excel va boshqa fayllar\n"
         "/reyting — eng zo'r o'yinchilar\n"
         "/premium — video, hikoya, ovozlashtirish, referat, tadqiq, test, til ustozi, CV, biznes-reja\n"
-        "/ai — AI tanlash (Claude, ChatGPT, Gemini, Grok...)\n"
+        "/ai — AI tanlash (Claude, ChatGPT, Gemini, Groq...)\n"
+        "/rasmai — rasm chizadigan AI ni tanlash\n"
         "/video — video nima haqidaligini bilish\n"
         "/ovoz — ovozli javobni yoqish/o'chirish\n"
         "/status — Gemini modellari holati",
@@ -1233,20 +1230,45 @@ async def open_game(callback: CallbackQuery) -> None:
 # ---------- BIR NECHTA AI: FOYDALANUVCHI O'ZI TANLAYDI ----------
 # Kalitlar faqat Render Environment'da turadi. Kalit yo'q AI tugmada ko'rinmaydi.
 # Gemini hammaga bepul; qolganlari pullik API bo'lgani uchun Premium uchun.
+# kind: "free" — bepul API (limitli), "paid" — pullik API (faqat Premium)
 AI_PROVIDERS = {
-    "claude": {"title": "🟠 Claude", "key": "ANTHROPIC_API_KEY"},
-    "gpt": {"title": "🟢 ChatGPT", "key": "OPENAI_API_KEY"},
-    "gemini": {"title": "✨ Gemini", "key": None},
-    "grok": {"title": "⚫ Grok", "key": "XAI_API_KEY"},
-    "deepseek": {"title": "🔵 DeepSeek", "key": "DEEPSEEK_API_KEY"},
-    "mistral": {"title": "🟣 Mistral", "key": "MISTRAL_API_KEY"},
+    "claude": {"title": "🟠 Claude", "key": "ANTHROPIC_API_KEY", "kind": "paid",
+               "info": "Juda aqlli, uzun matn va kodda kuchli. Faqat Premium."},
+    "gpt": {"title": "🟢 ChatGPT", "key": "OPENAI_API_KEY", "kind": "paid",
+            "info": "Hammabop kuchli AI. Faqat Premium."},
+    "gemini": {"title": "✨ Gemini", "key": None, "kind": "gemini",
+               "info": "Hammaga bepul, kunlik xabar chegarasi yo'q. Rasm, fayl, video va qidiruv ham shunda."},
+    "grok": {"title": "⚫ Grok", "key": "XAI_API_KEY", "kind": "paid",
+             "info": "Erkin uslubli AI. Faqat Premium."},
+    "deepseek": {"title": "🔵 DeepSeek", "key": "DEEPSEEK_API_KEY", "kind": "paid",
+                 "info": "Mantiq va matematikada zo'r. Faqat Premium."},
+    "mistral": {"title": "🟣 Mistral", "key": "MISTRAL_API_KEY", "kind": "free",
+                "info": "Yevropa AI si. Bepul, kunlik xabar chegarasi bor (pastga qarang)."},
+    "groq": {"title": "⚡ Groq (Llama)", "key": "GROQ_API_KEY", "kind": "free",
+             "info": "Eng tez javob beradi. Bepul, kunlik xabar chegarasi bor."},
+    "cerebras": {"title": "🧠 Cerebras", "key": "CEREBRAS_API_KEY", "kind": "free",
+                 "info": "Katta ochiq model, tez. Bepul, kunlik xabar chegarasi bor."},
+    "openrouter": {"title": "🌐 OpenRouter", "key": "OPENROUTER_API_KEY", "kind": "free",
+                   "info": "Bepul modellar to'plami. Bepul, kunlik xabar chegarasi bor."},
+    "github": {"title": "🐙 GitHub Models", "key": "GITHUB_MODELS_TOKEN", "kind": "free",
+               "info": "GitHub'ning bepul AI si. Bepul, kunlik xabar chegarasi bor."},
+    "cloudflare": {"title": "☁️ Cloudflare AI", "key": "CF_API_TOKEN", "kind": "free",
+                   "info": "Cloudflare'ning bepul AI si. Bepul, kunlik xabar chegarasi bor."},
 }
+# Bepul AI lardagi bir kunlik xabar chegarasi (bitta foydalanuvchi uchun, hamma bepul AI lar birga)
+FREE_AI_DAILY = int(os.getenv("FREE_AI_DAILY", "20"))
+PREMIUM_AI_DAILY = int(os.getenv("PREMIUM_AI_DAILY", "200"))
+ai_usage: dict[tuple[int, str], int] = {}
 # OpenAI formatidagi (chat/completions) AI lar manzili
 AI_URLS = {
     "gpt": "https://api.openai.com/v1/chat/completions",
     "grok": "https://api.x.ai/v1/chat/completions",
     "deepseek": "https://api.deepseek.com/chat/completions",
     "mistral": "https://api.mistral.ai/v1/chat/completions",
+    "groq": "https://api.groq.com/openai/v1/chat/completions",
+    "cerebras": "https://api.cerebras.ai/v1/chat/completions",
+    "openrouter": "https://openrouter.ai/api/v1/chat/completions",
+    "github": "https://models.github.ai/inference/chat/completions",
 }
 AI_MODELS = {
     "claude": os.getenv("ANTHROPIC_MODEL", "claude-sonnet-5-5").strip(),
@@ -1254,6 +1276,11 @@ AI_MODELS = {
     "grok": os.getenv("XAI_MODEL", "grok-4").strip(),
     "deepseek": os.getenv("DEEPSEEK_MODEL", "deepseek-chat").strip(),
     "mistral": os.getenv("MISTRAL_MODEL", "mistral-large-latest").strip(),
+    "groq": os.getenv("GROQ_MODEL", "llama-3.3-70b-versatile").strip(),
+    "cerebras": os.getenv("CEREBRAS_MODEL", "gpt-oss-120b").strip(),
+    "openrouter": os.getenv("OPENROUTER_MODEL", "meta-llama/llama-3.3-70b-instruct:free").strip(),
+    "github": os.getenv("GITHUB_MODEL", "openai/gpt-4.1-mini").strip(),
+    "cloudflare": os.getenv("CLOUDFLARE_MODEL", "@cf/meta/llama-3.3-70b-instruct-fp8-fast").strip(),
 }
 AI_MAX_TOKENS = 2000
 user_ai: dict[int, str] = {}
@@ -1263,8 +1290,17 @@ def ai_available() -> list[str]:
     return [
         code
         for code, info in AI_PROVIDERS.items()
-        if info["key"] is None or os.getenv(info["key"], "").strip()
+        if info["key"] is None
+        or (code == "cloudflare" and all(cf_creds()))
+        or (code != "cloudflare" and os.getenv(info["key"], "").strip())
     ]
+
+
+def cf_creds() -> tuple[str, str]:
+    """Cloudflare kalitlari: rasm yaratishdagi CF_* nomlari yoki CLOUDFLARE_* nomlari."""
+    account = os.getenv("CF_ACCOUNT_ID", "").strip() or os.getenv("CLOUDFLARE_ACCOUNT_ID", "").strip()
+    token = os.getenv("CF_API_TOKEN", "").strip() or os.getenv("CLOUDFLARE_API_TOKEN", "").strip()
+    return account, token
 
 
 async def get_user_ai(user_id: int) -> str:
@@ -1287,7 +1323,7 @@ async def set_user_ai(user_id: int, code: str) -> None:
 
 async def ask_other_ai(code: str, messages: list[dict]) -> str:
     """Claude, ChatGPT, Grok, DeepSeek, Mistral ga so'rov. messages: [{role, content(str)}], system alohida."""
-    key = os.getenv(AI_PROVIDERS[code]["key"], "").strip()
+    key = cf_creds()[1] if code == "cloudflare" else os.getenv(AI_PROVIDERS[code]["key"], "").strip()
     model = AI_MODELS[code]
     system = SYSTEM_PROMPT
     chat = [m for m in messages if m["role"] != "system"]
@@ -1314,7 +1350,10 @@ async def ask_other_ai(code: str, messages: list[dict]) -> str:
                 return "".join(
                     b.get("text", "") for b in data.get("content", []) if b.get("type") == "text"
                 ).strip()
-        url = AI_URLS[code]
+        if code == "cloudflare":
+            url = f"https://api.cloudflare.com/client/v4/accounts/{cf_creds()[0]}/ai/v1/chat/completions"
+        else:
+            url = AI_URLS[code]
         async with session.post(
             url,
             headers={"Authorization": f"Bearer {key}"},
@@ -1326,24 +1365,92 @@ async def ask_other_ai(code: str, messages: list[dict]) -> str:
             return (data["choices"][0]["message"]["content"] or "").strip()
 
 
+def today_key() -> str:
+    return time.strftime("%Y-%m-%d")
+
+
+async def ai_daily_limit(user_id: int) -> int:
+    return PREMIUM_AI_DAILY if await is_premium(user_id) else FREE_AI_DAILY
+
+
+def ai_used_today(user_id: int) -> int:
+    return ai_usage.get((user_id, today_key()), 0)
+
+
 async def ai_menu_markup(user_id: int) -> InlineKeyboardMarkup:
     current = await get_user_ai(user_id)
     rows = []
     for code in ai_available():
         mark = "✅ " if code == current else ""
-        lock = " ⭐" if code != "gemini" else ""
+        lock = " ⭐" if AI_PROVIDERS[code]["kind"] == "paid" else ""
         rows.append([InlineKeyboardButton(text=f"{mark}{AI_PROVIDERS[code]['title']}{lock}", callback_data=f"ai:{code}")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
 async def show_ai_menu(message: Message, user_id: int) -> None:
+    lines = [f"{AI_PROVIDERS[c]['title']} — {AI_PROVIDERS[c]['info']}" for c in ai_available()]
+    limit = await ai_daily_limit(user_id)
+    left = max(0, limit - ai_used_today(user_id))
     await message.answer(
-        "🤖 Qaysi AI bilan suhbatlashasiz?\n\n"
-        "✨ Gemini — hammaga bepul\n"
-        "⭐ belgili AI lar — Premium uchun\n\n"
-        "Tanlangan AI oddiy matnli suhbatda javob beradi. Rasm, fayl, video va qidiruvni Gemini bajaradi.",
+        "🤖 Qaysi AI bilan suhbatlashasiz? Tanlang:\n\n" + "\n".join(lines) + "\n\n"
+        "📏 LIMITLAR ODDIY TILDA:\n"
+        "• ✨ Gemini — istagancha yozing.\n"
+        f"• Qolgan bepul AI lar (⚡🧠🌐🐙☁️🟣) — bir kunda hammasi birga {FREE_AI_DAILY} ta xabar. "
+        f"Premium bo'lsangiz {PREMIUM_AI_DAILY} ta.\n"
+        "• ⭐ belgili AI lar — faqat Premium.\n"
+        "• Kun tugagach (yarim tundan keyin) limit yangilanadi.\n"
+        "• Limit tugasa, bot o'zi Gemini'ga o'tadi, javobsiz qolmaysiz.\n\n"
+        f"Bugun sizda qoldi: {left} / {limit} ta xabar.\n"
+        "ℹ️ Tanlangan AI faqat oddiy matnli suhbatda javob beradi. Rasm, fayl, video va qidiruvni Gemini bajaradi.",
         reply_markup=await ai_menu_markup(user_id),
     )
+
+
+async def ask_ai(
+    user_id: int,
+    user_content: str | list[dict],
+    history_label: str | None = None,
+    save_history: bool = True,
+) -> str:
+    """Foydalanuvchi tanlagan AI ga yo'naltiradi; xato yoki limit bo'lsa Gemini'ga o'tadi."""
+    note = ""
+    chosen = "gemini"
+    if save_history and isinstance(user_content, str):
+        chosen = await get_user_ai(user_id)
+    if chosen != "gemini":
+        kind = AI_PROVIDERS[chosen]["kind"]
+        title = AI_PROVIDERS[chosen]["title"]
+        if kind == "paid" and not await is_premium(user_id):
+            note = f"⭐ {title} faqat Premium uchun, shu savolga Gemini javob berdi.\n\n"
+        elif ai_used_today(user_id) >= await ai_daily_limit(user_id):
+            note = "📏 Bugungi limit tugadi, shu savolga Gemini javob berdi. Limit ertaga yangilanadi.\n\n"
+        else:
+            user_history = await load_history(user_id)
+            try:
+                answer = await ask_other_ai(
+                    chosen, user_history + [{"role": "user", "content": user_content}]
+                )
+                if answer:
+                    key = (user_id, today_key())
+                    ai_usage[key] = ai_usage.get(key, 0) + 1
+                    history[user_id] = (
+                        user_history
+                        + [
+                            {"role": "user", "content": user_content},
+                            {"role": "assistant", "content": answer},
+                        ]
+                    )[-MAX_HISTORY_MESSAGES:]
+                    try:
+                        await save_history_to_db(user_id)
+                    except Exception:
+                        logging.exception("Tarixni saqlashda xato")
+                    return answer
+            except Exception as error:
+                logging.exception("%s ishlamadi, Gemini'ga o'tildi", chosen)
+                if "429" in str(error):
+                    note = f"⏳ {title} ning umumiy bepul limiti vaqtincha tugagan, Gemini javob berdi.\n\n"
+    answer = await ask_gemini_chat(user_id, user_content, history_label, save_history)
+    return note + answer if note else answer
 
 
 @dp.message(Command("ai"))
@@ -1364,8 +1471,8 @@ async def choose_ai(callback: CallbackQuery) -> None:
     await callback.answer()
     if code not in ai_available():
         return
-    if code != "gemini" and not await is_premium(user_id):
-        await callback.message.answer("⭐ Bu AI Premium uchun. Gemini bepul ishlayveradi.")
+    if AI_PROVIDERS[code]["kind"] == "paid" and not await is_premium(user_id):
+        await callback.message.answer("⭐ Bu AI faqat Premium uchun. ✨ Gemini va bepul AI lar hammaga ochiq.")
         await show_premium(callback.message, user_id)
         return
     await set_user_ai(user_id, code)
@@ -1376,6 +1483,92 @@ async def choose_ai(callback: CallbackQuery) -> None:
 async def cmd_id(message: Message) -> None:
     if message.from_user:
         await message.answer(f"Sizning Telegram ID raqamingiz: {message.from_user.id}")
+
+
+# ---------- RASM AI TANLASH ----------
+FREE_IMG_DAILY = int(os.getenv("FREE_IMG_DAILY", "5"))
+PREMIUM_IMG_DAILY = int(os.getenv("PREMIUM_IMG_DAILY", "30"))
+img_usage: dict[tuple[int, str], int] = {}
+user_img: dict[int, str] = {}
+IMG_ENGINES = {
+    "auto": ("🎲 Avto (eng yaxshisi)", "Bot o'zi eng mosini tanlaydi. Tavsiya qilinadi."),
+    "gemini": ("✨ Gemini rasm", "Eng chiroyli va aniq rasm. Google'ning umumiy bepul limiti bor, ko'p odam chizsa vaqtincha to'xtashi mumkin."),
+    "cloudflare": ("☁️ Cloudflare FLUX", "FLUX modeli, sifati yaxshi. Cloudflare bepul kuniga ~10 000 'neuron' beradi, bu taxminan bir necha o'nlab rasm (hamma foydalanuvchilar uchun umumiy)."),
+    "pollinations": ("🌸 Pollinations", "Turli rasm modellari. Bepul, tezligi o'zgaruvchan."),
+}
+
+
+def img_engines_available() -> list[str]:
+    result = ["auto", "gemini"]
+    if all(cf_creds()):
+        result.append("cloudflare")
+    if os.getenv("POLLINATIONS_KEY", "").strip():
+        result.append("pollinations")
+    return result
+
+
+def img_used_today(user_id: int) -> int:
+    return img_usage.get((user_id, today_key()), 0)
+
+
+async def img_daily_limit(user_id: int) -> int:
+    return PREMIUM_IMG_DAILY if await is_premium(user_id) else FREE_IMG_DAILY
+
+
+async def get_user_img(user_id: int) -> str:
+    if user_id not in user_img:
+        rows = await sql("SELECT engine FROM img_prefs WHERE user_id = $1", user_id)
+        user_img[user_id] = rows[0][0] if rows else "auto"
+    return user_img[user_id] if user_img[user_id] in img_engines_available() else "auto"
+
+
+async def show_img_menu(message: Message, user_id: int) -> None:
+    current = await get_user_img(user_id)
+    rows = [
+        [InlineKeyboardButton(text=("✅ " if code == current else "") + IMG_ENGINES[code][0], callback_data=f"img:{code}")]
+        for code in img_engines_available()
+    ]
+    limit = await img_daily_limit(user_id)
+    left = max(0, limit - img_used_today(user_id))
+    lines = [f"{IMG_ENGINES[c][0]} — {IMG_ENGINES[c][1]}" for c in img_engines_available()]
+    await message.answer(
+        "🖼 Rasmni qaysi AI chizsin? Tanlang:\n\n" + "\n".join(lines) + "\n\n"
+        "📏 LIMITLAR ODDIY TILDA:\n"
+        f"• Bitta odam uchun bir kunda {FREE_IMG_DAILY} ta rasm. ⭐ Premium bo'lsangiz {PREMIUM_IMG_DAILY} ta.\n"
+        "• Kun yarim tundan keyin yangilanadi.\n"
+        "• Tanlangan AI ishlamasa, bot boshqasiga o'zi o'tadi.\n"
+        "• Limit faqat rasm tayyor bo'lganda hisoblanadi.\n\n"
+        f"Bugun sizda qoldi: {left} / {limit} ta rasm.\n"
+        "Rasm chizish uchun 🎨 Rasm chizish tugmasini bosing.",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=rows),
+    )
+
+
+@dp.message(Command("rasmai"))
+async def cmd_imgai(message: Message) -> None:
+    if message.from_user:
+        await show_img_menu(message, message.from_user.id)
+
+
+@dp.message(F.text == BTN_IMGAI)
+async def btn_imgai(message: Message) -> None:
+    await cmd_imgai(message)
+
+
+@dp.callback_query(F.data.startswith("img:"))
+async def choose_img(callback: CallbackQuery) -> None:
+    await callback.answer()
+    code = callback.data.split(":", 1)[1]
+    if code not in img_engines_available():
+        return
+    user_img[callback.from_user.id] = code
+    await sql(
+        "INSERT INTO img_prefs (user_id, engine) VALUES ($1, $2) "
+        "ON CONFLICT (user_id) DO UPDATE SET engine = excluded.engine",
+        callback.from_user.id,
+        code,
+    )
+    await callback.message.answer(f"{IMG_ENGINES[code][0]} tanlandi. 🎨 Rasm chizish tugmasini bosing va tavsif yozing.")
 
 
 @dp.message(Command("reset"))
@@ -3237,4 +3430,3 @@ async def main() -> None:
 
 if __name__ == "__main__":
     asyncio.run(main())
-    
