@@ -1594,6 +1594,18 @@ async def cmd_status(message: Message) -> None:
         wait = int(model_cooldowns.get(model_name, 0.0) - now)
         state = "tayyor" if wait <= 0 else f"tanaffusda ({wait} s)"
         lines.append(f"• {model_name} — {state}")
+    available = ai_available()
+    lines += ["", "🤖 Suhbat AI lari (ulangan / ulanmagan):"]
+    for code, info in AI_PROVIDERS.items():
+        if code in available:
+            lines.append(f"✅ {info['title']} — ulangan")
+        else:
+            need = "CF_ACCOUNT_ID va CF_API_TOKEN" if code == "cloudflare" else info["key"]
+            lines.append(f"➖ {info['title']} — ulanmagan (Render'da {need} kerak)")
+    lines += ["", "🖼 Rasm AI lari:"]
+    for code in IMG_ENGINES:
+        if code in img_engines_available():
+            lines.append(f"✅ {IMG_ENGINES[code][0]}")
     await message.answer("\n".join(lines))
 
 
