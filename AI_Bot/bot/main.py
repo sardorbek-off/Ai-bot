@@ -1174,30 +1174,27 @@ async def cmd_start(message: Message) -> None:
         pending_mode.pop(message.from_user.id, None)
         await save_user(message.from_user.id, message.from_user.full_name)
     await message.answer(
-        "Salom! Men haqiqiy Gemini imkoniyatlariga ega AI botman.\n\n"
+        "Salom! Men ko'plan AI imkoniyatlarini bir joyda jamlagan AI botman.\n\n"
         "Nimalar qila olaman:\n"
-        "• Istalgan savolga javob berish (suhbat xotirasi bilan)\n"
-        '• /img — AI orqali rasm chizish (yoki "rasm chiz ..." deb yozing)\n'
-        "• /search — internetdan jonli qidirish\n"
-        "• Rasm yuboring — rasmdagi matn/narsani tushunib tahlil qilaman\n"
-        "• Ovozli xabar yuboring — tinglab javob beraman\n"
-        "• PDF / kod / matn fayl yuboring — o'qib tushuntiraman\n"
-        "• YouTube havolasi yoki video yuboring — nima haqidaligini aytaman\n\n"
-        "/oyin — AI ga qarshi 10 xil o'yin 🤯\n"
-        "/reset — suhbat xotirasini tozalash\n"
-        "/tarjima — tarjimon\n"
-        "/slayd — taqdimot yaratish\n"
-        "/pdf — PDF hujjat yaratish\n"
-        "/fayl — kod, Word, Excel va boshqa fayllar\n"
-        "/reyting — eng zo'r o'yinchilar\n"
-        "/premium — video, hikoya, ovozlashtirish, referat, tadqiq, test, til ustozi, CV, biznes-reja\n"
-        "/ai — AI tanlash (Claude, ChatGPT, Gemini, Groq...)\n"
-        "/rasmai — rasm chizadigan AI ni tanlash\n"
-        "/video — video nima haqidaligini bilish\n"
-        "/ovoz — ovozli javobni yoqish/o'chirish\n"
-        "/status — Gemini modellari holati",
+        "• Istalgan savolga javob berish (suhbat xotirasi bilan)🫙\n"
+        "• /img — AI orqali rasm chizish🎨\n"
+        "• /search — internetdan jonli qidirish🔍\n"
+        "• /oyin — AI ga qarshi 10 xil o'yin 🤯\n"
+        "• /reset — suhbat xotirasini tozalash🧹\n"
+        "• /tarjima — tarjimon\n"
+        "• /slayd — taqdimot yaratish🎴\n"
+        "• /pdf — PDF hujjat yaratish📂\n"
+        "• /fayl — kod, Word, Excel va boshqa fayllar📁\n"
+        "• /reyting — eng zo'r o'yinchilar↗\n"
+        "• /premium — video, hikoya, ovozlashtirish, referat, tadqiq, test, til ustozi, CV, biznes-reja⭐\n"
+        "• /ai — AI tanlash (Claude, ChatGPT, Gemini, Groq...)🤖\n"
+        "• /rasmai — rasm chizadigan AI ni tanlash👆\n"
+        "• /video — video nima haqidaligini bilish\n"
+        "• /ovoz — ovozli javobni yoqish/o'chirish🔊\n"
+        "• /status — Gemini modellari holati🤖\n"
+        "• /id — O'z profil id ingizni bilib oling🆔",
         reply_markup=MAIN_KEYBOARD,
-    )
+    ) 
 
 
 @dp.message(Command("oyin"))
