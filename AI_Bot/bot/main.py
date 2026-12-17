@@ -354,8 +354,11 @@ Kengaytmani so'rovga qarab tanla:
 - kod yoki matn: py, js, html, css, txt, md, json, sql va h.k.
 - Word hujjat: docx (sarlavha "# " bilan, ro'yxat "- " bilan boshlansin)
 - Excel jadval: xlsx (mazmunni CSV ko'rinishida yoz, ajratkich vergul)
-- taqdimot yoki slayd: pptx (har bir slayd "# Sarlavha" bilan boshlanib, ostida "- " qatorlar).
-  Birinchi slayd mavzu nomi va bitta qisqa izoh. Son aytilmasa 7 ta slayd, har birida 3-5 ta qisqa band.
+- taqdimot yoki slayd: pptx. Har bir slayd "# Sarlavha" bilan boshlansin; keyingi qatorda "- " bilan
+  3-5 ta qisqa, mazmunli band yozilsin (har biri 120 belgidan oshmasin). Birinchi bo'lim muqova: mavzu nomi va bitta aniq izoh.
+  Son aytilmasa 7 ta slayd (muqova bilan birga). Mantiqiy ketma-ketlik tuz: kirish, asosiy g'oyalar,
+  misol yoki amaliy qo'llash, yakuniy xulosa. Har slaydda bitta asosiy fikr bo'lsin; takror yozma.
+  Tinglovchi yoki uslub aytilsa, til va mazmunni shunga mosla. Tekshirilmagan raqam va manbalarni o'ylab topma.
 - PDF hujjat: pdf (sarlavha "# " yoki "## " bilan, ro'yxat "- " bilan boshlansin, jadval ishlatma)
 
 So'rov: """
@@ -379,64 +382,108 @@ def parse_file_answer(answer: str) -> tuple[str, str] | None:
 NAVY = RGBColor(0x07, 0x1A, 0x3D)
 CYAN = RGBColor(0x00, 0xD4, 0xFF)
 WHITE = RGBColor(0xFF, 0xFF, 0xFF)
+CARD = RGBColor(0x0D, 0x2A, 0x52)
+MUTED = RGBColor(0xA9, 0xC2, 0xDD)
+VIOLET = RGBColor(0x9B, 0x7B, 0xFF)
 
 
 def add_text(slide, box, lines: list[str], size: int, color, bold=False) -> None:
     """Slaydga matn qutisi qo'shadi. box = (chap, tepa, eni, bo'yi) dyuymda."""
     frame = slide.shapes.add_textbox(*(Inches(v) for v in box)).text_frame
     frame.word_wrap = True
+    frame.margin_left = Inches(0.04)
+    frame.margin_right = Inches(0.04)
+    frame.margin_top = Inches(0.03)
+    frame.margin_bottom = Inches(0.03)
     for index, line in enumerate(lines):
         paragraph = frame.paragraphs[0] if index == 0 else frame.add_paragraph()
         paragraph.text = line
-        paragraph.space_after = Pt(14)
+        paragraph.space_after = Pt(10)
         paragraph.font.size = Pt(size)
         paragraph.font.bold = bold
         paragraph.font.color.rgb = color
+        paragraph.font.name = "Aptos"
+
+
+def add_shape(slide, box, fill, shape_type=1) -> None:
+    shape = slide.shapes.add_shape(shape_type, *(Inches(v) for v in box))
+    shape.fill.solid()
+    shape.fill.fore_color.rgb = fill
+    shape.line.fill.background()
+
+
+def add_footer(slide, page: int, total: int) -> None:
+    add_text(slide, (0.85, 7.08, 8.5, 0.22), ["SARDOR AI  •  TAQDIMOT"], 9, MUTED, True)
+    add_text(slide, (11.35, 7.02, 1.0, 0.28), [f"{page:02d} / {total:02d}"], 10, CYAN, True)
 
 
 def build_slides(content: str):
     sections: list[tuple[str, list[str]]] = []
     for line in content.splitlines():
         line = line.strip().replace("**", "")
+        if line.startswith("```") or line.startswith(("FILENAME:", "Izoh:", "Mana taqdimot")):
+            continue
         if line.startswith("#"):
-            sections.append((line.lstrip("# "), []))
+            title = line.lstrip("# ").strip()
+            if title:
+                sections.append((title[:110], []))
         elif line:
             if not sections:
                 sections.append(("Taqdimot", []))
-            sections[-1][1].append(line.removeprefix("- ").removeprefix("* "))
+            point = line.removeprefix("- ").removeprefix("* ").strip()
+            if point:
+                sections[-1][1].append(point)
     sections = sections or [("Taqdimot", [])]
 
     show = pptx.Presentation()
     show.slide_width, show.slide_height = Inches(13.333), Inches(7.5)
 
-    def new_slide(bar):
+    def new_slide():
         slide = show.slides.add_slide(show.slide_layouts[6])  # bo'sh slayd
         slide.background.fill.solid()
         slide.background.fill.fore_color.rgb = NAVY
-        shape = slide.shapes.add_shape(1, *(Inches(v) for v in bar))  # neon chiziq
-        shape.fill.solid()
-        shape.fill.fore_color.rgb = CYAN
-        shape.line.fill.background()
+        add_shape(slide, (0.0, 0.0, 0.16, 7.5), CYAN)
         return slide
 
     title, subtitle = sections[0]
-    cover = new_slide((1, 4.35, 3, 0.09))
-    add_text(cover, (0.9, 1.6, 11.5, 2.6), [title], 46 if len(title) < 60 else 34, WHITE, True)
-    add_text(cover, (0.9, 4.7, 11.5, 2), subtitle[:3], 22, CYAN)
-
-    for title, points in sections[1:]:
-        # Sig'may qolsa, keyingi slaydga o'tadi
+    content_pages: list[tuple[str, list[str]]] = []
+    for section_title, points in sections[1:]:
         pages: list[list[str]] = [[]]
         for point in points:
-            if pages[-1] and (len(pages[-1]) == 5 or len("".join(pages[-1])) + len(point) > 420):
+            if pages[-1] and (len(pages[-1]) == 5 or sum(map(len, pages[-1])) + len(point) > 460):
                 pages.append([])
             pages[-1].append(point)
-        for page in pages:
-            slide = new_slide((0, 0, 0.18, 7.5))
-            add_text(slide, (0.8, 0.45, 11.8, 1.4), [title], 34 if len(title) < 55 else 26, CYAN, True)
-            if page:
-                size = 24 if len("".join(page)) < 320 else 20
-                add_text(slide, (0.9, 2.0, 11.5, 5), [f"•  {p}" for p in page], size, WHITE)
+        content_pages.extend((section_title, page) for page in pages)
+    total = 1 + len(content_pages)
+    cover = new_slide()
+    add_text(cover, (0.95, 0.65, 7.0, 0.35), ["SARDOR AI  •  TAQDIMOT"], 13, CYAN, True)
+    add_shape(cover, (0.95, 1.38, 0.12, 2.15), VIOLET)
+    add_text(cover, (1.35, 1.28, 10.6, 2.2), [title], 46 if len(title) < 48 else 34, WHITE, True)
+    if subtitle:
+        add_text(cover, (1.38, 3.65, 10.2, 1.4), [subtitle[0]], 22, MUTED)
+    add_shape(cover, (1.35, 5.62, 3.15, 0.07), CYAN)
+    add_text(cover, (1.35, 5.92, 9.5, 0.45), ["Aniq g'oyalar. Ravshan taqdimot."], 15, CYAN)
+    add_footer(cover, 1, total)
+
+    page_no = 1
+    for title, page in content_pages:
+        page_no += 1
+        slide = new_slide()
+        add_text(slide, (0.82, 0.48, 10.8, 0.4), [f"ASOSIY G'OYA  /  {page_no - 1:02d}"], 11, VIOLET, True)
+        add_text(slide, (0.82, 0.95, 11.4, 0.9), [title], 32 if len(title) < 52 else 26, WHITE, True)
+        add_shape(slide, (0.82, 1.88, 1.15, 0.055), CYAN)
+        if page:
+            count = len(page)
+            top, gap = 2.15, 0.91 if count >= 5 else 0.98
+            height = 0.78 if count >= 5 else 0.84
+            for index, point in enumerate(page):
+                y = top + index * gap
+                size = 15 if len(point) > 145 else (17 if len(point) > 110 else 19)
+                add_shape(slide, (0.82, y, 11.55, height), CARD)
+                add_shape(slide, (0.82, y, 0.07, height), CYAN if index % 2 == 0 else VIOLET)
+                add_text(slide, (1.08, y + 0.12, 0.52, 0.4), [f"{index + 1:02d}"], 13, CYAN, True)
+                add_text(slide, (1.68, y + 0.10, 10.35, height - 0.14), [point], size, WHITE)
+        add_footer(slide, page_no, total)
     return show
 
 
