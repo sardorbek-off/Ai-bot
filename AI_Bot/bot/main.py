@@ -31,6 +31,7 @@ import random
 import re
 import sqlite3
 import subprocess
+import sys
 import tempfile
 import time
 import urllib.parse
@@ -1747,17 +1748,16 @@ async def cmd_reset(message: Message) -> None:
 @dp.message(Command("app"))
 async def cmd_app(message: Message) -> None:
     app_url = os.getenv("MINIAPP_URL", "").strip()
-    if not app_url:
+    if not app_url or "manus.space" in app_url.lower():
         base = (os.getenv("WEBHOOK_URL") or os.getenv("RENDER_EXTERNAL_URL") or "").strip().rstrip("/")
-        if base:
-            app_url = f"{base}/app"
+        app_url = f"{base}/app" if base else ""
     if not app_url:
         await message.answer("Mini-ilova manzili (MINIAPP_URL yoki WEBHOOK_URL) hali sozlanmagan.")
         return
     kb = InlineKeyboardMarkup(
         inline_keyboard=[[InlineKeyboardButton(text="✨ Sardor AI Mini-ilovasini ochish", web_app=WebAppInfo(url=app_url))]]
     )
-    await message.answer("Mini-ilovada suhbat, Canva slaydlar, rasm va sozlamalar mavjud:", reply_markup=kb)
+    await message.answer("Mini-ilovada suhbat, AI model tanlash, Canva slaydlar va sozlamalar mavjud:", reply_markup=kb)
 
 
 @dp.message(Command("status"))
@@ -3537,8 +3537,15 @@ async def run_webhook_server(bot: Bot, webhook_base: str, port: int) -> None:
     )
     webhook_url = f"{webhook_base.rstrip('/')}/webhook"
 
+    sys.modules.setdefault("main", sys.modules[__name__])
+    try:
+        import miniapp_api
+    except ImportError:
+        from . import miniapp_api
+
     async def on_startup() -> None:
         await bot.set_my_commands(BOT_COMMANDS)
+        await miniapp_api.sync_bot_menu_button(bot, webhook_base)
         await bot.set_webhook(
             webhook_url,
             secret_token=secret,
@@ -3548,9 +3555,10 @@ async def run_webhook_server(bot: Bot, webhook_base: str, port: int) -> None:
 
     dp.startup.register(on_startup)
 
-    app = web.Application()
+    app = web.Application(client_max_size=1024 * 1024)
     app.router.add_get("/", health_check)
     add_score_route(app, bot.token)
+    miniapp_api.register_miniapp_routes(app, bot.token, bot)
     SimpleRequestHandler(
         dispatcher=dp,
         bot=bot,

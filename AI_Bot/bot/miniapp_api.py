@@ -1,10 +1,11 @@
 """Sardor AI Telegram Mini App API va Web UI (/app).
 
 main.py dagi mavjud bot yordamchilari va slides_engine.py bilan to'liq
-integratsiya qilingan: Chat, Rasm, Canva Slayd, Fayl/PDF, Qidiruv, Tarjima
-va Sozlamalar (AI model, Rasm AI, Ovozli javob, Xotirani tozalash).
+integratsiya qilingan: Chat, Tarix, Rasm, Canva Slayd, Fayl/PDF/Reja,
+Qidiruv, Tarjima va Sozlamalar (AI model tanlash, Rasm AI, Ovozli javob,
+Xotirani tozalash).
 
-Render Start Command: python miniapp_api.py
+Render Start Command: python miniapp_api.py (yoki python main.py)
 """
 
 from __future__ import annotations
@@ -17,17 +18,23 @@ import json
 import logging
 import os
 import re
+import sys
 import time
 import urllib.parse
 from pathlib import Path
 
 from aiogram import Bot
-from aiogram.types import BufferedInputFile
+from aiogram.types import BufferedInputFile, MenuButtonWebApp, WebAppInfo
 from aiogram.webhook.aiohttp_server import SimpleRequestHandler, setup_application
 from aiohttp import web
 from openai import AsyncOpenAI
 
-import main as bot
+if "main" in sys.modules:
+    import main as bot
+elif getattr(sys.modules.get("__main__"), "BOT_COMMANDS", None) is not None:
+    bot = sys.modules["__main__"]
+else:
+    import main as bot
 import slides_engine
 
 DEFAULT_APP_ORIGIN = "https://geminichat-5efpmbu7.manus.space"
@@ -39,11 +46,39 @@ MAX_PROMPT_CHARS = 4000
 def allowed_origins() -> set[str]:
     raw = os.getenv("ALLOWED_ORIGINS", DEFAULT_APP_ORIGIN)
     origins = {item.strip().rstrip("/") for item in raw.split(",") if item.strip()}
-    for env_key in ("WEBHOOK_URL", "RENDER_EXTERNAL_URL"):
+    for env_key in ("WEBHOOK_URL", "RENDER_EXTERNAL_URL", "MINIAPP_URL"):
         val = os.getenv(env_key, "").strip().rstrip("/")
         if val:
-            origins.add(val)
+            parsed = urllib.parse.urlparse(val)
+            if parsed.scheme and parsed.netloc:
+                origins.add(f"{parsed.scheme}://{parsed.netloc}")
     return origins
+
+
+def resolve_miniapp_url(webhook_base: str = "") -> str:
+    """Mini-ilova URL manzilini aniqlaydi (eski manus.space o'rniga o'z /app sahifasini beradi)."""
+    env_url = os.getenv("MINIAPP_URL", "").strip()
+    if env_url and "manus.space" not in env_url.lower():
+        return env_url
+    base = (webhook_base or os.getenv("WEBHOOK_URL") or os.getenv("RENDER_EXTERNAL_URL") or "").strip().rstrip("/")
+    return f"{base}/app" if base else ""
+
+
+async def sync_bot_menu_button(telegram_bot: Bot, webhook_base: str = "") -> None:
+    """Telegram botning chap pastdagi Mini App tugmasini avtomatik yangilaydi."""
+    app_url = resolve_miniapp_url(webhook_base)
+    if not app_url.startswith("https://"):
+        return
+    try:
+        await telegram_bot.set_chat_menu_button(
+            menu_button=MenuButtonWebApp(
+                text="✨ Sardor AI",
+                web_app=WebAppInfo(url=app_url),
+            )
+        )
+        logging.info("Mini App menyu tugmasi yangilandi: %s", app_url)
+    except Exception:
+        logging.warning("Mini App menyu tugmasini yangilab bo'lmadi", exc_info=True)
 
 
 def verify_init_data(init_data: str, bot_token: str) -> dict | None:
@@ -238,6 +273,15 @@ async def update_settings(request: web.Request) -> web.Response:
     return web.json_response(await _build_settings_snapshot(user_id, name))
 
 
+async def get_history(request: web.Request) -> web.Response:
+    user, err = _require_auth(request)
+    if err:
+        return err
+    user_id, _ = await _ensure_user(user)
+    items = await bot.load_history(user_id)
+    return web.json_response({"history": items[-30:]})
+
+
 async def reset_history(request: web.Request) -> web.Response:
     user, err = _require_auth(request)
     if err:
@@ -260,7 +304,7 @@ async def chat(request: web.Request) -> web.Response:
 
     user_id, _ = await _ensure_user(user)
     answer = await bot.ask_ai(user_id, message.strip())
-    return web.json_response({"reply": answer})
+    return web.json_response({"reply": answer, "ai": await bot.get_user_ai(user_id)})
 
 
 async def image(request: web.Request) -> web.Response:
@@ -315,7 +359,6 @@ async def slides(request: web.Request) -> web.Response:
     raw = await bot.ask_ai(user_id, bot.SLIDE_JSON_PROMPT + prompt_text, save_history=False)
     plan = bot.parse_slide_plan(raw)
     if not plan:
-        # Markdown zaxira rejasi
         md_answer = await bot.ask_ai(
             user_id,
             bot.FILE_PROMPT + prompt_text + "\n\nFayl turi albatta pptx bo'lsin.",
@@ -356,16 +399,17 @@ async def slides(request: web.Request) -> web.Response:
 
     sent_to_chat = False
     if payload.get("send_to_chat", True):
-        try:
-            tg_bot: Bot = request.app["telegram_bot"]
-            await tg_bot.send_document(
-                chat_id=user_id,
-                document=BufferedInputFile(pptx_bytes, filename=filename),
-                caption=f"🎨 {title}\n• Slaydlar: {slides_count} ta • Uslub: {theme_name}",
-            )
-            sent_to_chat = True
-        except Exception:
-            logging.warning("Mini-ilova slaydini chatga yuborib bo'lmadi", exc_info=True)
+        tg_bot: Bot | None = request.app.get("telegram_bot")
+        if tg_bot is not None:
+            try:
+                await tg_bot.send_document(
+                    chat_id=user_id,
+                    document=BufferedInputFile(pptx_bytes, filename=filename),
+                    caption=f"🎨 {title}\n• Slaydlar: {slides_count} ta • Uslub: {theme_name}",
+                )
+                sent_to_chat = True
+            except Exception:
+                logging.warning("Mini-ilova slaydini chatga yuborib bo'lmadi", exc_info=True)
 
     return web.json_response(
         {
@@ -410,12 +454,13 @@ async def create_file(request: web.Request) -> web.Response:
 
     sent_to_chat = False
     if payload.get("send_to_chat", True):
-        try:
-            tg_bot: Bot = request.app["telegram_bot"]
-            await tg_bot.send_document(chat_id=user_id, document=BufferedInputFile(data, filename=name))
-            sent_to_chat = True
-        except Exception:
-            logging.warning("Mini-ilova faylini chatga yuborib bo'lmadi", exc_info=True)
+        tg_bot: Bot | None = request.app.get("telegram_bot")
+        if tg_bot is not None:
+            try:
+                await tg_bot.send_document(chat_id=user_id, document=BufferedInputFile(data, filename=name))
+                sent_to_chat = True
+            except Exception:
+                logging.warning("Mini-ilova faylini chatga yuborib bo'lmadi", exc_info=True)
 
     return web.json_response(
         {
@@ -465,76 +510,258 @@ MINIAPP_HTML = """<!doctype html>
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no" />
-  <title>Sardor AI Studio</title>
+  <title>Sardor AI</title>
   <script src="https://telegram.org/js/telegram-web-app.js"></script>
   <style>
     :root {
-      --bg: var(--tg-theme-bg-color, #0b1120);
-      --card: var(--tg-theme-secondary-bg-color, #162036);
-      --text: var(--tg-theme-text-color, #f8fafc);
-      --muted: var(--tg-theme-hint-color, #94a3b8);
-      --accent: var(--tg-theme-button-color, #38bdf8);
-      --accent-text: var(--tg-theme-button-text-color, #071120);
-      --border: rgba(148,163,184,.2);
+      --bg: #070913;
+      --bg2: #120d26;
+      --card: rgba(20, 24, 43, 0.86);
+      --card-solid: #15192e;
+      --text: #f8fafc;
+      --muted: #94a3b8;
+      --accent: #38bdf8;
+      --accent2: #8b5cf6;
+      --border: rgba(148, 163, 184, 0.18);
     }
-    * { box-sizing: border-box; }
-    body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: var(--bg); color: var(--text); padding-bottom: 76px; }
-    header { padding: 14px 16px; display: flex; align-items: center; justify-content: space-between; border-bottom: 1px solid var(--border); position: sticky; top: 0; background: var(--bg); z-index: 10; }
-    header h1 { margin: 0; font-size: 17px; }
-    .badge { font-size: 11px; padding: 3px 9px; border-radius: 999px; background: var(--card); border: 1px solid var(--border); color: var(--accent); font-weight: 600; }
-    main { padding: 14px; max-width: 640px; margin: 0 auto; }
+    * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: radial-gradient(circle at 80% 10%, rgba(139, 92, 246, 0.22), transparent 45%),
+                  radial-gradient(circle at 15% 80%, rgba(56, 189, 248, 0.16), transparent 50%),
+                  linear-gradient(180deg, var(--bg) 0%, var(--bg2) 100%);
+      color: var(--text);
+      min-height: 100vh;
+      padding-bottom: 92px;
+    }
+    .topbar {
+      position: sticky; top: 0; z-index: 20;
+      display: flex; align-items: center; justify-content: space-between;
+      padding: 12px 16px;
+      background: rgba(7, 9, 19, 0.78);
+      backdrop-filter: blur(14px);
+      border-bottom: 1px solid var(--border);
+    }
+    .topbar-left { display: flex; align-items: center; gap: 10px; }
+    .icon-btn {
+      background: rgba(255,255,255,0.06); border: 1px solid var(--border);
+      color: var(--text); width: 34px; height: 34px; border-radius: 10px;
+      display: grid; place-items: center; cursor: pointer; font-size: 16px;
+    }
+    .model-btn {
+      background: rgba(255,255,255,0.06); border: 1px solid var(--border);
+      color: var(--text); padding: 7px 12px; border-radius: 999px;
+      font-size: 14px; font-weight: 600; cursor: pointer;
+      display: flex; align-items: center; gap: 6px;
+    }
+    .topbar-right { display: flex; align-items: center; gap: 8px; }
+    .pill-plan {
+      font-size: 12px; font-weight: 600; padding: 6px 12px; border-radius: 999px;
+      background: linear-gradient(135deg, rgba(56,189,248,0.16), rgba(139,92,246,0.24));
+      border: 1px solid rgba(139,92,246,0.45); color: #e2e8f0;
+    }
+    .orb {
+      width: 32px; height: 32px; border-radius: 50%;
+      background: radial-gradient(circle at 30% 30%, #38bdf8, #6366f1 55%, #1e1b4b);
+      border: 1px solid rgba(255,255,255,0.22);
+      display: grid; place-items: center; font-size: 13px; font-weight: 700;
+    }
+    main { padding: 16px; max-width: 640px; margin: 0 auto; }
     .panel { display: none; }
     .panel.active { display: block; }
-    .card { background: var(--card); border: 1px solid var(--border); border-radius: 14px; padding: 14px; margin-bottom: 12px; }
+    .hero { text-align: center; padding: 18px 8px 14px; }
+    .eyebrow {
+      display: inline-flex; align-items: center; gap: 6px;
+      font-size: 11px; letter-spacing: 0.08em; font-weight: 700;
+      padding: 5px 12px; border-radius: 999px;
+      background: rgba(56,189,248,0.08); border: 1px solid var(--border);
+      color: #cbd5e1; margin-bottom: 14px;
+    }
+    .eyebrow::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: var(--accent); }
+    .hero h1 { font-size: 27px; line-height: 1.24; margin: 0 0 10px; font-weight: 700; }
+    .hero h1 em { font-style: italic; font-family: Georgia, serif; font-weight: 600; color: #e2e8f0; }
+    .hero p { margin: 0 0 16px; font-size: 13px; color: var(--muted); }
+    .chips { display: flex; flex-wrap: wrap; justify-content: center; gap: 8px; margin-bottom: 16px; }
+    .chip {
+      background: var(--card); border: 1px solid var(--border); color: var(--text);
+      padding: 8px 13px; border-radius: 999px; font-size: 12px; font-weight: 500;
+      cursor: pointer; display: inline-flex; align-items: center; gap: 6px;
+    }
+    .card {
+      background: var(--card); border: 1px solid var(--border);
+      border-radius: 16px; padding: 14px; margin-bottom: 12px;
+      backdrop-filter: blur(12px);
+    }
+    .mode-switch {
+      display: inline-flex; background: rgba(255,255,255,0.05);
+      border: 1px solid var(--border); border-radius: 999px; padding: 3px;
+      margin-bottom: 10px;
+    }
+    .mode-switch button {
+      border: 0; background: transparent; color: var(--muted);
+      padding: 6px 14px; border-radius: 999px; font-size: 12px; font-weight: 600; cursor: pointer;
+    }
+    .mode-switch button.active { background: rgba(255,255,255,0.14); color: var(--text); }
     label { display: block; font-size: 12px; color: var(--muted); margin-bottom: 6px; font-weight: 600; }
-    textarea, input, select { width: 100%; background: var(--bg); color: var(--text); border: 1px solid var(--border); border-radius: 10px; padding: 10px 12px; font-size: 14px; outline: none; margin-bottom: 10px; }
-    button.primary { width: 100%; background: var(--accent); color: var(--accent-text); border: 0; border-radius: 10px; padding: 11px 14px; font-size: 14px; font-weight: 700; cursor: pointer; }
-    button.secondary { width: 100%; background: transparent; color: var(--text); border: 1px solid var(--border); border-radius: 10px; padding: 10px 14px; font-size: 14px; font-weight: 600; cursor: pointer; }
-    button:disabled { opacity: 0.55; }
+    textarea, input, select {
+      width: 100%; background: rgba(7, 9, 19, 0.72); color: var(--text);
+      border: 1px solid var(--border); border-radius: 12px;
+      padding: 11px 13px; font-size: 14px; outline: none; margin-bottom: 10px;
+    }
+    button.primary {
+      width: 100%; border: 0; border-radius: 12px; padding: 12px 14px;
+      font-size: 14px; font-weight: 700; cursor: pointer; color: #fff;
+      background: linear-gradient(135deg, #0ea5e9, #7c3aed);
+    }
+    button.secondary {
+      width: 100%; background: rgba(255,255,255,0.04); color: var(--text);
+      border: 1px solid var(--border); border-radius: 12px; padding: 11px 14px;
+      font-size: 14px; font-weight: 600; cursor: pointer;
+    }
+    .composer-row { display: flex; gap: 8px; align-items: flex-end; }
+    .composer-row textarea { margin-bottom: 0; flex: 1; resize: none; }
+    .send-btn {
+      width: 44px; height: 44px; border-radius: 50%; border: 0; cursor: pointer; flex-shrink: 0;
+      background: linear-gradient(135deg, #38bdf8, #8b5cf6); color: #fff; font-size: 18px;
+      display: grid; place-items: center;
+    }
+    .msg { padding: 10px 12px; border-radius: 12px; margin-bottom: 8px; font-size: 14px; line-height: 1.5; white-space: pre-wrap; }
+    .msg.user { background: rgba(56, 189, 248, 0.14); border: 1px solid rgba(56, 189, 248, 0.25); }
+    .msg.bot { background: rgba(255, 255, 255, 0.04); border: 1px solid var(--border); }
     .out { white-space: pre-wrap; font-size: 14px; line-height: 1.5; }
     .out img { width: 100%; border-radius: 12px; margin-top: 8px; }
-    .row { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 8px 0; border-bottom: 1px solid var(--border); }
+    .row { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 10px 0; border-bottom: 1px solid var(--border); }
     .row:last-child { border-bottom: 0; }
-    nav { position: fixed; bottom: 0; left: 0; right: 0; background: var(--card); border-top: 1px solid var(--border); display: grid; grid-template-columns: repeat(5, 1fr); padding: 6px 4px; z-index: 20; }
-    nav button { background: none; border: 0; color: var(--muted); font-size: 11px; padding: 6px 2px; display: flex; flex-direction: column; align-items: center; gap: 2px; cursor: pointer; }
+    .status-dot { text-align: center; font-size: 11px; color: var(--muted); margin-top: 6px; }
+    .status-dot::before { content: "● "; color: #22c55e; }
+    nav {
+      position: fixed; bottom: 0; left: 0; right: 0; z-index: 25;
+      background: rgba(11, 14, 28, 0.94); backdrop-filter: blur(14px);
+      border-top: 1px solid var(--border);
+      display: grid; grid-template-columns: repeat(5, 1fr); padding: 7px 4px 10px;
+    }
+    nav button {
+      background: none; border: 0; color: var(--muted); font-size: 11px;
+      padding: 4px 2px; display: flex; flex-direction: column; align-items: center; gap: 3px; cursor: pointer;
+    }
     nav button.active { color: var(--accent); font-weight: 700; }
+    .modal-backdrop {
+      position: fixed; inset: 0; background: rgba(0,0,0,0.65); z-index: 40;
+      display: none; align-items: flex-end; justify-content: center;
+    }
+    .modal-backdrop.open { display: flex; }
+    .sheet {
+      width: 100%; max-width: 640px; background: var(--card-solid);
+      border-top-left-radius: 20px; border-top-right-radius: 20px;
+      border-top: 1px solid var(--border); padding: 16px; max-height: 75vh; overflow-y: auto;
+    }
+    .sheet h3 { margin: 0 0 12px; font-size: 16px; display: flex; justify-content: space-between; align-items: center; }
+    .model-item {
+      width: 100%; text-align: left; background: rgba(255,255,255,0.04);
+      border: 1px solid var(--border); color: var(--text); border-radius: 12px;
+      padding: 11px 13px; margin-bottom: 8px; cursor: pointer;
+      display: flex; justify-content: space-between; align-items: center; font-size: 14px;
+    }
+    .model-item.selected { border-color: var(--accent); background: rgba(56,189,248,0.12); }
+    .toast {
+      position: fixed; bottom: 84px; left: 50%; transform: translateX(-50%);
+      background: #1e293b; color: #f8fafc; border: 1px solid var(--border);
+      padding: 9px 14px; border-radius: 12px; font-size: 13px; z-index: 50; display: none;
+      max-width: 90%; text-align: center;
+    }
   </style>
 </head>
 <body>
-  <header>
-    <h1>✨ Sardor AI</h1>
-    <span class="badge" id="planBadge">Yuklanmoqda...</span>
-  </header>
+  <div class="topbar">
+    <div class="topbar-left">
+      <button class="icon-btn" onclick="openTabByName('tools')" title="Vositalar">☰</button>
+      <button class="model-btn" onclick="openModelModal()">
+        <span id="activeModelLabel">Sardor AI</span> <span>⌄</span>
+      </button>
+    </div>
+    <div class="topbar-right">
+      <span class="pill-plan" id="planBadge">Shaxsiy</span>
+      <div class="orb" id="userOrb">✦</div>
+    </div>
+  </div>
+
   <main>
+    <!-- CHAT / ASOSIY -->
     <section id="tab-chat" class="panel active">
-      <div class="card">
-        <label>AI bilan suhbat</label>
-        <textarea id="chatInput" rows="3" placeholder="Savolingizni yozing..."></textarea>
-        <button class="primary" onclick="sendChat()">Yuborish</button>
+      <div class="hero">
+        <div class="eyebrow">SHAXSIY YORDAMCHINGIZ</div>
+        <h1>Nimada yordam beray,<br><em id="heroName">do'stim</em>?</h1>
+        <p>Fikringizni yozing — birgalikda yechim topamiz.</p>
+        <div class="chips">
+          <button class="chip" onclick="quickMode('chat', 'Sun\\'iy intellekt haqida qisqa tushuntir')">✨ Savol berish</button>
+          <button class="chip" onclick="openTabByName('image')">🖼 Rasm yaratish</button>
+          <button class="chip" onclick="openTabByName('slides')">📊 Slayd yaratish</button>
+          <button class="chip" onclick="openTabByName('tools')">🌐 Qidiruv &amp; Tarjima</button>
+        </div>
       </div>
-      <div class="card out" id="chatOut">Javob shu yerda chiqadi.</div>
+
+      <div id="chatLog"></div>
+
+      <div class="card">
+        <div class="mode-switch">
+          <button class="active" id="modeChatBtn" onclick="setComposerMode('chat')">Chat</button>
+          <button id="modeSlideBtn" onclick="setComposerMode('slide')">Slayd</button>
+          <button id="modePlanBtn" onclick="setComposerMode('plan')">Reja</button>
+        </div>
+        <div class="composer-row">
+          <textarea id="chatInput" rows="2" placeholder="Savolingizni yozing..."></textarea>
+          <button class="send-btn" onclick="submitComposer()">➤</button>
+        </div>
+        <div class="status-dot" id="aiStatusDot">AI xizmati sozlangan</div>
+      </div>
     </section>
 
+    <!-- TARIX -->
+    <section id="tab-history" class="panel">
+      <div class="card">
+        <div class="row">
+          <strong>🕒 Suhbat tarixi</strong>
+          <button class="chip" onclick="loadHistory()">Yangilash</button>
+        </div>
+      </div>
+      <div id="historyList" class="card out">Tarix yuklanmoqda...</div>
+    </section>
+
+    <!-- RASM -->
+    <section id="tab-image" class="panel">
+      <div class="card">
+        <label>🎨 AI Rasm yaratish</label>
+        <textarea id="imgPrompt" rows="3" placeholder="Masalan: Kosmosda suzayotgan futuristik shahar"></textarea>
+        <button class="primary" onclick="makeImage()">Rasm yaratish</button>
+      </div>
+      <div class="card out" id="imgOut">Tayyor rasm shu yerda ko'rinadi.</div>
+    </section>
+
+    <!-- SLAYD / REJA / FAYL -->
     <section id="tab-slides" class="panel">
       <div class="card">
-        <label>Canva uslubida taqdimot mavzusi</label>
+        <label>📊 Canva uslubida taqdimot (PPTX)</label>
         <textarea id="slideTopic" rows="3" placeholder="Masalan: Sun'iy intellekt kelajagi haqida 7 slayd"></textarea>
         <label>Dizayn mavzusi</label>
         <select id="slideTheme"></select>
-        <button class="primary" onclick="makeSlides()">📊 Slayd yaratish</button>
+        <button class="primary" onclick="makeSlides()">Canva Slayd yaratish</button>
       </div>
-      <div class="card out" id="slideOut">Tayyor .pptx fayl ham shu yerdan yuklanadi, ham bot chatiga yuboriladi.</div>
-    </section>
-
-    <section id="tab-image" class="panel">
       <div class="card">
-        <label>Rasm tavsifi</label>
-        <textarea id="imgPrompt" rows="3" placeholder="Masalan: Kosmosda suzayotgan futuristik shahar"></textarea>
-        <button class="primary" onclick="makeImage()">🎨 Rasm chizish</button>
+        <label>📄 Hujjat / Reja yaratish (PDF, Word, Excel)</label>
+        <textarea id="filePrompt" rows="2" placeholder="Mavzu yoki reja matnini yozing..."></textarea>
+        <select id="fileKind">
+          <option value="pdf">📕 PDF hujjat</option>
+          <option value="docx">📘 Word (.docx)</option>
+          <option value="xlsx">📗 Excel (.xlsx)</option>
+          <option value="txt">📝 Matn (.txt)</option>
+        </select>
+        <button class="secondary" onclick="makeFile()">Hujjat tayyorlash</button>
       </div>
-      <div class="card out" id="imgOut">Rasm shu yerda ko'rinadi.</div>
+      <div class="card out" id="slideOut">Tayyor fayl ham shu yerdan yuklanadi, ham bot chatiga yuboriladi.</div>
     </section>
 
+    <!-- VOSITALAR (QIDIRUV / TARJIMA) -->
     <section id="tab-tools" class="panel">
       <div class="card">
         <label>🌐 Jonli Google qidiruvi</label>
@@ -550,10 +777,11 @@ MINIAPP_HTML = """<!doctype html>
       <div class="card out" id="toolsOut">Natija shu yerda chiqadi.</div>
     </section>
 
+    <!-- SOZLAMALAR -->
     <section id="tab-settings" class="panel">
       <div class="card">
         <div class="row"><span>Foydalanuvchi</span><strong id="userName">—</strong></div>
-        <div class="row"><span>Holat</span><strong id="userPlan">—</strong></div>
+        <div class="row"><span>Tarif holati</span><strong id="userPlan">—</strong></div>
       </div>
       <div class="card">
         <label>🤖 Suhbat AI modeli</label>
@@ -564,31 +792,78 @@ MINIAPP_HTML = """<!doctype html>
           <span>🔊 Ovozli javob</span>
           <input type="checkbox" id="setVoice" style="width:auto;margin:0;" />
         </div>
-        <button class="primary" style="margin-top:10px" onclick="saveSettings()">Sozlamalarni saqlash</button>
+        <button class="primary" style="margin-top:12px" onclick="saveSettings()">✅ Sozlamalarni saqlash</button>
         <button class="secondary" style="margin-top:8px" onclick="clearHistory()">🗑 Suhbat xotirasini tozalash</button>
       </div>
-      <div class="card out" id="setOut">Sozlamalar tayyor.</div>
+      <div class="card out" id="setOut">Barcha sozlamalar bot bilan sinxron ishlaydi.</div>
     </section>
   </main>
 
   <nav>
-    <button class="active" onclick="openTab('chat', this)">💬<span>Suhbat</span></button>
-    <button onclick="openTab('slides', this)">📊<span>Slayd</span></button>
-    <button onclick="openTab('image', this)">🎨<span>Rasm</span></button>
-    <button onclick="openTab('tools', this)">🌐<span>Vositalar</span></button>
-    <button onclick="openTab('settings', this)">⚙️<span>Sozlamalar</span></button>
+    <button class="active" data-tab="chat" onclick="openTab('chat', this)">💬<span>Suhbat</span></button>
+    <button data-tab="history" onclick="openTab('history', this); loadHistory();">🕒<span>Tarix</span></button>
+    <button data-tab="image" onclick="openTab('image', this)">🖼<span>Rasm</span></button>
+    <button data-tab="slides" onclick="openTab('slides', this)">📊<span>Slayd</span></button>
+    <button data-tab="settings" onclick="openTab('settings', this)">⚙️<span>Sozlama</span></button>
   </nav>
+
+  <!-- MODEL TANLASH MODALI -->
+  <div class="modal-backdrop" id="modelModal" onclick="if(event.target===this) closeModelModal()">
+    <div class="sheet">
+      <h3>
+        <span>🤖 AI modelini tanlang</span>
+        <button class="icon-btn" onclick="closeModelModal()">✕</button>
+      </h3>
+      <div id="modelList">Yuklanmoqda...</div>
+    </div>
+  </div>
+
+  <div class="toast" id="toast"></div>
 
 <script>
 const tg = window.Telegram && window.Telegram.WebApp;
 if (tg) { tg.ready(); tg.expand(); }
 const initData = tg ? tg.initData : "";
+let snapshot = null;
+let composerMode = "chat";
+
+function showToast(msg) {
+  const t = document.getElementById("toast");
+  t.textContent = msg;
+  t.style.display = "block";
+  clearTimeout(window._toastTimer);
+  window._toastTimer = setTimeout(() => { t.style.display = "none"; }, 2800);
+}
 
 function openTab(name, btn) {
   document.querySelectorAll(".panel").forEach(p => p.classList.remove("active"));
   document.querySelectorAll("nav button").forEach(b => b.classList.remove("active"));
-  document.getElementById("tab-" + name).classList.add("active");
-  btn.classList.add("active");
+  const el = document.getElementById("tab-" + name);
+  if (el) el.classList.add("active");
+  if (btn) btn.classList.add("active");
+}
+
+function openTabByName(name) {
+  const navBtn = document.querySelector(`nav button[data-tab="${name}"]`);
+  openTab(name, navBtn);
+}
+
+function setComposerMode(mode) {
+  composerMode = mode;
+  document.getElementById("modeChatBtn").classList.toggle("active", mode === "chat");
+  document.getElementById("modeSlideBtn").classList.toggle("active", mode === "slide");
+  document.getElementById("modePlanBtn").classList.toggle("active", mode === "plan");
+  const inp = document.getElementById("chatInput");
+  if (mode === "slide") inp.placeholder = "Qaysi mavzuda Canva slayd tayyorlay?";
+  else if (mode === "plan") inp.placeholder = "Qaysi mavzuda batafsil reja tuzay?";
+  else inp.placeholder = "Savolingizni yozing...";
+}
+
+function quickMode(mode, text) {
+  openTabByName("chat");
+  setComposerMode(mode);
+  document.getElementById("chatInput").value = text;
+  document.getElementById("chatInput").focus();
 }
 
 async function api(path, method="GET", body=null) {
@@ -601,18 +876,26 @@ async function api(path, method="GET", body=null) {
 }
 
 function applySnapshot(snap) {
-  document.getElementById("planBadge").textContent = snap.user.is_premium ? "⭐ Premium" : "Bepul";
-  document.getElementById("userName").textContent = snap.user.name || "Foydalanuvchi";
-  document.getElementById("userPlan").textContent = snap.user.is_premium ? "⭐ Premium" : "Oddiy tarif";
+  snapshot = snap;
+  const fullName = snap.user.name || "do'stim";
+  document.getElementById("heroName").textContent = fullName;
+  document.getElementById("userName").textContent = fullName;
+  document.getElementById("userOrb").textContent = fullName.trim().charAt(0).toUpperCase() || "✦";
+  document.getElementById("planBadge").textContent = snap.user.is_premium ? "⭐ Premium" : "Shaxsiy";
+  document.getElementById("userPlan").textContent = snap.user.is_premium ? "⭐ Premium" : "Bepul tarif";
 
   const aiSel = document.getElementById("setAi");
-  aiSel.innerHTML = snap.options.ai_models.map(m => `<option value="${m.code}">${m.title}${m.premium_only ? " ⭐" : ""}</option>`).join("");
+  aiSel.innerHTML = snap.options.ai_models.map(m =>
+    `<option value="${m.code}">${m.title}${m.premium_only ? " ⭐" : ""}</option>`
+  ).join("");
   aiSel.value = snap.settings.ai;
+
+  const activeObj = snap.options.ai_models.find(m => m.code === snap.settings.ai);
+  document.getElementById("activeModelLabel").textContent = activeObj ? activeObj.title : "Sardor AI";
 
   const imgSel = document.getElementById("setImg");
   imgSel.innerHTML = snap.options.image_engines.map(e => `<option value="${e.code}">${e.title}</option>`).join("");
   imgSel.value = snap.settings.image_engine;
-
   document.getElementById("setVoice").checked = !!snap.settings.voice_enabled;
 
   const thSel = document.getElementById("slideTheme");
@@ -624,20 +907,101 @@ function applySnapshot(snap) {
   if (!trSel.options.length) {
     trSel.innerHTML = snap.options.languages.map(l => `<option value="${l.code}">${l.name}</option>`).join("");
   }
+  renderModelList();
+}
+
+function renderModelList() {
+  const box = document.getElementById("modelList");
+  if (!snapshot) return;
+  box.innerHTML = snapshot.options.ai_models.map(m => {
+    const selected = m.code === snapshot.settings.ai ? "selected" : "";
+    const badge = m.premium_only ? "⭐ Premium" : "Bepul";
+    return `<button class="model-item ${selected}" onclick="chooseModel('${m.code}')">
+      <span>${m.title}</span><small style="color:var(--muted)">${badge}</small>
+    </button>`;
+  }).join("");
+}
+
+function openModelModal() {
+  renderModelList();
+  document.getElementById("modelModal").classList.add("open");
+}
+
+function closeModelModal() {
+  document.getElementById("modelModal").classList.remove("open");
+}
+
+async function chooseModel(code) {
+  try {
+    const snap = await api("/api/settings", "POST", { ai: code });
+    applySnapshot(snap);
+    closeModelModal();
+    showToast("✅ Model almashtirildi: " + document.getElementById("activeModelLabel").textContent);
+  } catch (e) {
+    showToast("❌ " + e.message);
+  }
 }
 
 async function loadMe() {
-  try { applySnapshot(await api("/api/me")); }
-  catch (e) { document.getElementById("planBadge").textContent = "Telegramdan oching"; }
+  try {
+    applySnapshot(await api("/api/me"));
+  } catch (e) {
+    document.getElementById("aiStatusDot").textContent = "Telegram ichidan oching";
+  }
 }
 
-async function sendChat() {
-  const out = document.getElementById("chatOut");
-  const msg = document.getElementById("chatInput").value.trim();
-  if (!msg) return;
-  out.textContent = "⏳ Javob yozilmoqda...";
-  try { const d = await api("/api/chat", "POST", { message: msg }); out.textContent = d.reply; }
-  catch (e) { out.textContent = "❌ " + e.message; }
+function appendMsg(role, text) {
+  const log = document.getElementById("chatLog");
+  const div = document.createElement("div");
+  div.className = "msg " + role;
+  div.textContent = text;
+  log.appendChild(div);
+  return div;
+}
+
+async function submitComposer() {
+  const inp = document.getElementById("chatInput");
+  const text = inp.value.trim();
+  if (!text) return;
+  if (composerMode === "slide") {
+    openTabByName("slides");
+    document.getElementById("slideTopic").value = text;
+    await makeSlides();
+    return;
+  }
+  const prompt = composerMode === "plan"
+    ? `Quyidagi mavzu bo'yicha aniq, bosqichma-bosqich reja tuzib ber:\n\n${text}`
+    : text;
+  appendMsg("user", text);
+  inp.value = "";
+  const pending = appendMsg("bot", "⏳ Javob tayyorlanmoqda...");
+  try {
+    const d = await api("/api/chat", "POST", { message: prompt });
+    pending.textContent = d.reply;
+  } catch (e) {
+    pending.textContent = "❌ " + e.message;
+  }
+}
+
+async function loadHistory() {
+  const box = document.getElementById("historyList");
+  box.textContent = "⏳ Tarix yuklanmoqda...";
+  try {
+    const d = await api("/api/history");
+    if (!d.history || !d.history.length) {
+      box.textContent = "Hozircha suhbat tarixi bo'sh.";
+      return;
+    }
+    box.innerHTML = "";
+    d.history.forEach(item => {
+      const div = document.createElement("div");
+      div.className = "msg " + (item.role === "user" ? "user" : "bot");
+      div.textContent = (item.role === "user" ? "Siz: " : "AI: ") + item.content;
+      box.appendChild(div);
+    });
+  } catch (e) {
+    box.textContent = "❌ " + e.message;
+  }
 }
 
 async function makeSlides() {
@@ -653,6 +1017,25 @@ async function makeSlides() {
     for (let i = 0; i < bin.length; i++) arr[i] = bin.charCodeAt(i);
     const url = URL.createObjectURL(new Blob([arr], { type: d.mime_type }));
     out.innerHTML = `✅ <b>${d.title}</b><br>Slaydlar: ${d.slides_count} ta • Uslub: ${d.theme}<br>` +
+      (d.sent_to_chat ? "📩 Telegram chatga ham yuborildi.<br><br>" : "<br>") +
+      `<a href="${url}" download="${d.filename}" style="color:var(--accent);font-weight:700;">⬇️ ${d.filename} yuklab olish</a>`;
+  } catch (e) { out.textContent = "❌ " + e.message; }
+}
+
+async function makeFile() {
+  const out = document.getElementById("slideOut");
+  const prompt = document.getElementById("filePrompt").value.trim();
+  const kind = document.getElementById("fileKind").value;
+  if (!prompt) return;
+  out.textContent = "📄 Hujjat tayyorlanmoqda...";
+  try {
+    const d = await api("/api/file", "POST", { prompt, kind, send_to_chat: true });
+    if (d.is_text_only) { out.textContent = d.reply; return; }
+    const bin = atob(d.file_base64);
+    const arr = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) arr[i] = bin.charCodeAt(i);
+    const url = URL.createObjectURL(new Blob([arr]));
+    out.innerHTML = `✅ <b>${d.filename}</b> tayyor!<br>` +
       (d.sent_to_chat ? "📩 Telegram chatga ham yuborildi.<br><br>" : "<br>") +
       `<a href="${url}" download="${d.filename}" style="color:var(--accent);font-weight:700;">⬇️ ${d.filename} yuklab olish</a>`;
   } catch (e) { out.textContent = "❌ " + e.message; }
@@ -699,13 +1082,18 @@ async function saveSettings() {
     });
     applySnapshot(snap);
     out.textContent = "✅ Sozlamalar saqlandi!";
+    showToast("✅ Sozlamalar saqlandi");
   } catch (e) { out.textContent = "❌ " + e.message; }
 }
 
 async function clearHistory() {
   const out = document.getElementById("setOut");
-  try { const d = await api("/api/reset", "POST", {}); out.textContent = "✅ " + d.message; }
-  catch (e) { out.textContent = "❌ " + e.message; }
+  try {
+    const d = await api("/api/reset", "POST", {});
+    document.getElementById("chatLog").innerHTML = "";
+    out.textContent = "✅ " + d.message;
+    showToast("🗑 Xotira tozalandi");
+  } catch (e) { out.textContent = "❌ " + e.message; }
 }
 
 loadMe();
@@ -726,6 +1114,32 @@ async def preflight(_request: web.Request) -> web.Response:
     return web.Response(status=204)
 
 
+def register_miniapp_routes(app: web.Application, bot_token: str, telegram_bot: Bot) -> None:
+    """Mini-ilova sahifasi va barcha API endpointlarini aiohttp app ga ulaydi."""
+    if api_middleware not in app.middlewares:
+        app.middlewares.append(api_middleware)
+    app["bot_token"] = bot_token
+    app["telegram_bot"] = telegram_bot
+
+    app.router.add_get("/health", health)
+    app.router.add_get("/app", miniapp_page)
+    app.router.add_get("/miniapp", miniapp_page)
+
+    app.router.add_get("/api/me", me_or_settings)
+    app.router.add_get("/api/capabilities", me_or_settings)
+    app.router.add_get("/api/settings", me_or_settings)
+    app.router.add_post("/api/settings", update_settings)
+    app.router.add_get("/api/history", get_history)
+    app.router.add_post("/api/reset", reset_history)
+    app.router.add_post("/api/chat", chat)
+    app.router.add_post("/api/image", image)
+    app.router.add_post("/api/slides", slides)
+    app.router.add_post("/api/file", create_file)
+    app.router.add_post("/api/search", search)
+    app.router.add_post("/api/translate", translate)
+    app.router.add_route("OPTIONS", "/api/{tail:.*}", preflight)
+
+
 async def cleanup(_app: web.Application) -> None:
     if bot.client is not None:
         await bot.client.close()
@@ -739,27 +1153,10 @@ def create_app() -> web.Application:
     bot_token, api_key = bot.get_credentials()
     telegram_bot = Bot(token=bot_token)
     app = web.Application(middlewares=[api_middleware], client_max_size=1024 * 1024)
-    app["bot_token"] = bot_token
-    app["telegram_bot"] = telegram_bot
 
     app.router.add_get("/", bot.health_check)
-    app.router.add_get("/health", health)
-    app.router.add_get("/app", miniapp_page)
-    app.router.add_get("/miniapp", miniapp_page)
     bot.add_score_route(app, bot_token)
-
-    app.router.add_get("/api/me", me_or_settings)
-    app.router.add_get("/api/capabilities", me_or_settings)
-    app.router.add_get("/api/settings", me_or_settings)
-    app.router.add_post("/api/settings", update_settings)
-    app.router.add_post("/api/reset", reset_history)
-    app.router.add_post("/api/chat", chat)
-    app.router.add_post("/api/image", image)
-    app.router.add_post("/api/slides", slides)
-    app.router.add_post("/api/file", create_file)
-    app.router.add_post("/api/search", search)
-    app.router.add_post("/api/translate", translate)
-    app.router.add_route("OPTIONS", "/api/{tail:.*}", preflight)
+    register_miniapp_routes(app, bot_token, telegram_bot)
 
     webhook_base = (os.getenv("WEBHOOK_URL") or os.getenv("RENDER_EXTERNAL_URL") or "").strip()
     if not webhook_base:
@@ -772,6 +1169,7 @@ def create_app() -> web.Application:
         bot.client = AsyncOpenAI(api_key=api_key, base_url=bot.GEMINI_OPENAI_URL, timeout=60)
         await bot.init_db()
         await telegram_bot.set_my_commands(bot.BOT_COMMANDS)
+        await sync_bot_menu_button(telegram_bot, webhook_base)
         webhook_url = f"{webhook_base.rstrip('/')}/webhook"
         await telegram_bot.set_webhook(
             webhook_url,
