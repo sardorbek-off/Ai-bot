@@ -59,6 +59,7 @@ from aiogram.types import (
     Message,
     PreCheckoutQuery,
     ReplyKeyboardMarkup,
+    WebAppInfo,
 )
 from aiogram.webhook.aiohttp_server import SimpleRequestHandler, setup_application
 from aiohttp import web
@@ -147,6 +148,7 @@ BOT_COMMANDS = [
         description="Birqancha limitlar bor, shuning uchun iltimos, savolni qisqa va aniq yozing",
     ),
     BotCommand(command="start", description="Botni boshlash va qo'llanma"),
+    BotCommand(command="app", description="Mini-ilovani ochish"),
     BotCommand(command="img", description="AI orqali rasm yaratish"),
     BotCommand(command="search", description="Internetdan jonli qidirish"),
     BotCommand(command="oyin", description="AI ga qarshi 10 xil o'yin 🤯"),
@@ -1736,6 +1738,22 @@ async def cmd_reset(message: Message) -> None:
         tutor_mode.pop(message.from_user.id, None)
         await save_history_to_db(message.from_user.id)
     await message.answer("Suhbat xotirasi tozalandi.")
+
+
+@dp.message(Command("app"))
+async def cmd_app(message: Message) -> None:
+    app_url = os.getenv("MINIAPP_URL", "").strip()
+    if not app_url:
+        base = (os.getenv("WEBHOOK_URL") or os.getenv("RENDER_EXTERNAL_URL") or "").strip().rstrip("/")
+        if base:
+            app_url = f"{base}/app"
+    if not app_url:
+        await message.answer("Mini-ilova manzili (MINIAPP_URL yoki WEBHOOK_URL) hali sozlanmagan.")
+        return
+    kb = InlineKeyboardMarkup(
+        inline_keyboard=[[InlineKeyboardButton(text="✨ Sardor AI Mini-ilovasini ochish", web_app=WebAppInfo(url=app_url))]]
+    )
+    await message.answer("Mini-ilovada suhbat, Canva slaydlar, rasm va sozlamalar mavjud:", reply_markup=kb)
 
 
 @dp.message(Command("status"))
