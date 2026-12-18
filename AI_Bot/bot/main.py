@@ -66,6 +66,11 @@ from openai import APIConnectionError, APITimeoutError, AsyncOpenAI
 from pptx.dml.color import RGBColor
 from pptx.util import Inches, Pt
 
+try:
+    import slides_engine
+except ImportError:
+    from . import slides_engine
+
 # ---------- 1. SOZLAMALAR ----------
 # Birinchi model band (503), limit (429) yoki mavjud bo'lmasa (404), keyingisiga avtomatik o'tadi
 MODELS = [
@@ -550,7 +555,7 @@ def build_file(name: str, content: str) -> bytes:
             book.active.column_dimensions[column[0].column_letter].width = 22
         book.save(buf)
     elif ext == ".pptx":
-        build_slides(content).save(buf)
+        return slides_engine.build_slides_from_markdown(content)
     elif ext == ".pdf":
         return build_pdf(content)
     else:
@@ -558,7 +563,115 @@ def build_file(name: str, content: str) -> bytes:
     return buf.getvalue()
 
 
-async def handle_file_request(message: Message, request: str, kind: str = "") -> None:
+SLIDE_JSON_PROMPT = """Sen professional Canva taqdimot dizaynerisan. Foydalanuvchi so'roviga mos, vizual jihatdan boy va zamonaviy taqdimot rejasini FAQAT JSON ko'rinishida tuz (boshqa hech qanday matn yoki izoh yozma).
+
+Qoidalar:
+- Til: foydalanuvchi so'ragan tilda yoz (odatda o'zbekcha).
+- Slaydlar soni: so'rovda aytilmagan bo'lsa 7-8 ta slayd.
+- Mavzu ("theme"): quyidagilardan eng mosini tanla:
+  "tech_dark", "executive_navy", "minimal_light", "creative_violet", "nature_sage", "warm_terracotta", "ocean_teal".
+- Maketlarni ("layout") xilma-xil qil! Ketma-ket bir xil maket ishlatma:
+  1) "cover" (1-slayd): {"layout":"cover","badge":"KATEGORIYA","title":"...","subtitle":"...","image_prompt":"clean modern editorial illustration or photo without text, English"}
+  2) "cards_grid": {"layout":"cards_grid","tag":"BO'LIM","title":"...","items":[{"icon":"01","title":"...","desc":"qisqa aniq izoh (120 belgigacha)"}]} (3 yoki 4 ta karta)
+  3) "stats": {"layout":"stats","tag":"KO'RSATKICHLAR","title":"...","stats":[{"value":"85%","label":"qisqa izoh"}],"chart":{"type":"bar","labels":["A","B","C"],"values":[40,65,85]}} (chart ixtiyoriy, faqat mantiqiy sonlar bo'lsa qo'sh; "type": "bar" yoki "donut")
+  4) "two_column": {"layout":"two_column","tag":"TAQQOSLASH","title":"...","left":{"title":"1-ustun","points":["...","...","..."]},"right":{"title":"2-ustun","points":["...","...","..."]}}
+  5) "timeline": {"layout":"timeline","tag":"BOSQICHLAR","title":"...","steps":[{"title":"...","desc":"..."}]} (3-5 ta bosqich)
+  6) "split_image": {"layout":"split_image","tag":"TAHLIL","title":"...","points":["...","...","..."],"image_prompt":"clean modern visual without text, English"}
+  7) "quote": {"layout":"quote","quote":"Kuchli asosiy fikr yoki xulosa","author":"Manba yoki bo'lim nomi"}
+  8) "closing" (oxirgi slayd): {"layout":"closing","title":"E'tiboringiz uchun rahmat!","subtitle":"..."}
+- Tekshirilmagan aniq statistikani o'ylab topma; agar taxminiy bo'lsa "~" bilan ko'rsat yoki stats o'rniga boshqa maket ishlat.
+- Ko'pi bilan 2 ta slaydda "image_prompt" bo'lsin (cover va bitta split_image).
+
+JSON formati:
+{"filename":"mavzu_nomi.pptx","theme":"...","title":"...","slides":[...]}
+
+So'rov: """
+
+
+def parse_slide_plan(raw: str) -> dict | None:
+    text = raw.strip()
+    if text.startswith("```"):
+        text = re.sub(r"^```(?:json)?\s*|\s*```$", "", text, flags=re.DOTALL).strip()
+    start, end = text.find("{"), text.rfind("}")
+    if start == -1 or end <= start:
+        return None
+    try:
+        plan = json.loads(text[start : end + 1])
+    except Exception:
+        return None
+    if not isinstance(plan, dict) or not isinstance(plan.get("slides"), list) or not plan["slides"]:
+        return None
+    return plan
+
+
+async def _fetch_slide_image(prompt: str) -> bytes | None:
+    try:
+        img_bytes, _ = await asyncio.wait_for(
+            generate_ai_image(prompt, enhance=False, engine="auto"),
+            timeout=25,
+        )
+        return img_bytes
+    except Exception:
+        logging.warning("Slayd rasmini yaratib bo'lmadi: %s", prompt[:60])
+        return None
+
+
+async def handle_slide_request(message: Message, request: str) -> None:
+    status = await message.answer("🎨 Canva uslubida taqdimot tayyorlanyapti (dizayn + rasmlar)...")
+    try:
+        raw = await ask_ai(message.from_user.id, SLIDE_JSON_PROMPT + request, save_history=False)
+        plan = parse_slide_plan(raw)
+        if not plan:
+            await handle_file_request(message, request, "pptx", use_canva=False)
+            return
+
+        # Cover va split_image uchun ko'pi bilan 2 ta AI rasmni parallel yaratamiz
+        img_tasks: list[tuple[int, asyncio.Task]] = []
+        for idx, sdata in enumerate(plan["slides"]):
+            if len(img_tasks) >= 2:
+                break
+            prompt = str(sdata.get("image_prompt") or "").strip()
+            if prompt:
+                img_tasks.append((idx, asyncio.create_task(_fetch_slide_image(prompt))))
+
+        images: dict[int, bytes] = {}
+        if img_tasks:
+            results = await asyncio.gather(*(t for _, t in img_tasks), return_exceptions=True)
+            for (idx, _), res in zip(img_tasks, results):
+                if isinstance(res, bytes) and res:
+                    images[idx] = res
+
+        pptx_bytes = slides_engine.build_canva_presentation(plan, images=images)
+        raw_name = str(plan.get("filename") or "taqdimot.pptx")
+        clean_stem = re.sub(r"[^\w.\- ]", "", Path(raw_name).stem).strip(" .")[:50] or "taqdimot"
+        filename = f"{clean_stem}.pptx"
+        theme = slides_engine.pick_theme(plan.get("theme"), str(plan.get("title") or request))
+        caption = (
+            f"🎨 <b>{html.escape(str(plan.get('title') or 'Taqdimot'))}</b>\n"
+            f"• Slaydlar: {len(plan['slides'])} ta\n"
+            f"• Dizayn uslubi: {theme.name}"
+        )
+        await message.answer_document(
+            BufferedInputFile(pptx_bytes, filename=filename),
+            caption=caption,
+            parse_mode="HTML",
+        )
+    except Exception:
+        logging.exception("Canva slayd yaratishda xato")
+        await message.answer("Taqdimotni yaratib bo'lmadi. Mavzuni boshqacha yozib ko'ring.")
+    finally:
+        try:
+            await status.delete()
+        except Exception:
+            pass
+
+
+async def handle_file_request(
+    message: Message, request: str, kind: str = "", use_canva: bool = True
+) -> None:
+    if kind == "pptx" and use_canva:
+        await handle_slide_request(message, request)
+        return
     status = await message.answer("📄 Fayl tayyorlanyapti...")
     try:
         if kind:
