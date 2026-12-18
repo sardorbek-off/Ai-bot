@@ -608,7 +608,7 @@ def parse_slide_plan(raw: str) -> dict | None:
 
 async def _fetch_slide_image(prompt: str) -> bytes | None:
     try:
-        img_bytes, _ = await asyncio.wait_for(
+        img_bytes, _, _ = await asyncio.wait_for(
             generate_ai_image(prompt, enhance=False, engine="auto"),
             timeout=25,
         )
@@ -1681,6 +1681,16 @@ async def get_user_img(user_id: int) -> str:
     return user_img[user_id] if user_img[user_id] in img_engines_available() else "auto"
 
 
+async def set_user_img(user_id: int, code: str) -> None:
+    user_img[user_id] = code
+    await sql(
+        "INSERT INTO img_prefs (user_id, engine) VALUES ($1, $2) "
+        "ON CONFLICT (user_id) DO UPDATE SET engine = excluded.engine",
+        user_id,
+        code,
+    )
+
+
 async def show_img_menu(message: Message, user_id: int) -> None:
     current = await get_user_img(user_id)
     rows = [
@@ -1720,13 +1730,7 @@ async def choose_img(callback: CallbackQuery) -> None:
     code = callback.data.split(":", 1)[1]
     if code not in img_engines_available():
         return
-    user_img[callback.from_user.id] = code
-    await sql(
-        "INSERT INTO img_prefs (user_id, engine) VALUES ($1, $2) "
-        "ON CONFLICT (user_id) DO UPDATE SET engine = excluded.engine",
-        callback.from_user.id,
-        code,
-    )
+    await set_user_img(callback.from_user.id, code)
     await callback.message.answer(f"{IMG_ENGINES[code][0]} tanlandi. 🎨 Rasm chizish tugmasini bosing va tavsif yozing.")
 
 
